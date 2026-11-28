@@ -12,12 +12,14 @@ import {
 } from '../cloud/lead-screenshot.mjs';
 import {publishSource} from '../cloud/publish-policy.mjs';
 import {
+ buildNextAttachmentList,
  detectAllowedImageType,
  extractCellText,
  extractCellUrl,
  isPngBytes,
  matchRowsToScreenshots,
  normalizeUrlForMatch,
+ resolveExistingPolicy,
  resolveTableFields,
  uploadMatchedAttachments
 } from '../tools/feishu-attachment-plugin/src/matcher.mjs';
@@ -328,3 +330,92 @@ test('publishSource excludes plugin node_modules symlinks and workflows wire plu
  assert.match(pagesYml,/verify-published-snapshot\.mjs/);
  assert.match(verifyYml,/tools\/feishu-attachment-plugin\/build\.mjs/);
 });
+
+test('existing-attachment policy supports skip (default), append (preserving prior attachments with readback guard), and replace',async()=>{
+ assert.equal(resolveExistingPolicy({includeNonEmpty:false}),'skip');
+ assert.equal(resolveExistingPolicy({includeNonEmpty:false,existingPolicy:'replace'}),'skip');
+ assert.equal(resolveExistingPolicy({includeNonEmpty:true}),'append');
+ assert.equal(resolveExistingPolicy({includeNonEmpty:true,existingPolicy:'append'}),'append');
+ assert.equal(resolveExistingPolicy({includeNonEmpty:true,existingPolicy:'replace'}),'replace');
+
+ const oldAtt={token:'tok_old_1',name:'old.png',size:1234,type:'image/png',timeStamp:100};
+ const newAtt={token:'tok_new_2',name:'new.png',size:2048,type:'image/png',timeStamp:200};
+ const skipPlan=buildNextAttachmentList({existing:[oldAtt],added:newAtt,existingPolicy:'skip'});
+ assert.equal(skipPlan.skip,true);
+ const appendPlan=buildNextAttachmentList({existing:[oldAtt],added:newAtt,existingPolicy:'append'});
+ assert.equal(appendPlan.skip,false);
+ assert.equal(appendPlan.preservedCount,1);
+ assert.deepEqual(appendPlan.attachments,[oldAtt,newAtt]);
+ const replacePlan=buildNextAttachmentList({existing:[oldAtt],added:newAtt,existingPolicy:'replace'});
+ assert.equal(replacePlan.skip,false);
+ assert.equal(replacePlan.preservedCount,0);
+ assert.deepEqual(replacePlan.attachments,[newAtt]);
+
+ const pngOk=new Uint8Array(makeValidPng(0x66,2048));
+ const pngSha=sha256(Buffer.from(pngOk));
+ const item={recordId:'rec_existing',historyId:'20261129-001',screenshot:{assetName:'20261129-001-66666666.png',path:'./files/ok.png',sha256:pngSha}};
+
+ // 1. Append preserves prior attachment and verifies both old + new tokens on readback
+ const appendStore=new Map([['rec_existing',[oldAtt]]]);
+ const appendSummary=await uploadMatchedAttachments({
+  items:[item],
+  includeNonEmpty:true,
+  existingPolicy:'append',
+  fetchPng:async()=>pngOk,
+  sha256Hex:async b=>sha256(Buffer.from(b)),
+  createFile:(bytes,name,type)=>({bytes,name,size:bytes.length,type}),
+  uploadFile:async()=>'tok_new_append',
+  setCellValue:async(id,val)=>appendStore.set(id,val),
+  verifyCellValue:async(id)=>appendStore.get(id)||[]
+ });
+ assert.equal(appendSummary.existingPolicy,'append');
+ assert.equal(appendSummary.verified,1);
+ assert.equal(appendSummary.results[0].preservedCount,1);
+ assert.equal(appendStore.get('rec_existing').length,2);
+ assert.equal(appendStore.get('rec_existing')[0].token,'tok_old_1');
+ assert.equal(appendStore.get('rec_existing')[1].token,'tok_new_append');
+
+ // 2. Append fails closed as unconfirmed if readback shows an old attachment disappeared
+ const lossySummary=await uploadMatchedAttachments({
+  items:[item],
+  includeNonEmpty:true,
+  existingPolicy:'append',
+  fetchPng:async()=>pngOk,
+  sha256Hex:async b=>sha256(Buffer.from(b)),
+  createFile:(bytes,name,type)=>({bytes,name,size:bytes.length,type}),
+  uploadFile:async()=>'tok_new_lossy',
+  setCellValue:async()=>{},
+  verifyCellValue:(() => {
+   let reads=0;
+   return async()=>reads++===0?[oldAtt]:[{token:'tok_new_lossy',name:'20261129-001.png',size:2048,type:'image/png',timeStamp:300}];
+  })()
+ });
+ assert.equal(lossySummary.verified,0);
+ assert.equal(lossySummary.unconfirmed,1);
+ assert.equal(lossySummary.results[0].errorCode,'readback-existing-attachment-lost');
+
+ // 3. Replace writes only the new attachment
+ const replaceStore=new Map([['rec_existing',[oldAtt]]]);
+ const replaceSummary=await uploadMatchedAttachments({
+  items:[item],
+  includeNonEmpty:true,
+  existingPolicy:'replace',
+  fetchPng:async()=>pngOk,
+  sha256Hex:async b=>sha256(Buffer.from(b)),
+  createFile:(bytes,name,type)=>({bytes,name,size:bytes.length,type}),
+  uploadFile:async()=>'tok_new_replace',
+  setCellValue:async(id,val)=>replaceStore.set(id,val),
+  verifyCellValue:async(id)=>replaceStore.get(id)||[]
+ });
+ assert.equal(replaceSummary.existingPolicy,'replace');
+ assert.equal(replaceSummary.verified,1);
+ assert.equal(replaceSummary.results[0].preservedCount,0);
+ assert.equal(replaceStore.get('rec_existing').length,1);
+ assert.equal(replaceStore.get('rec_existing')[0].token,'tok_new_replace');
+
+ // 4. Plugin HTML exposes default-checked append radio and replace radio
+ const html=await readFile(new URL('../tools/feishu-attachment-plugin/index.html',import.meta.url),'utf8');
+ assert.match(html,/name="existing-policy" value="append" checked/);
+ assert.match(html,/name="existing-policy" value="replace"/);
+});
+

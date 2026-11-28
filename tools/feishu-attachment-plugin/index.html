@@ -60,8 +60,19 @@
         </div>
         <label class="checkbox-row">
           <input id="overwrite-toggle" type="checkbox">
-          <span>允许包含已有附件的行（默认关闭，绝不覆盖历史附件）</span>
+          <span>允许包含已有附件的行（默认关闭，仅补传空行）</span>
         </label>
+        <div id="existing-policy-box" class="policy-box hidden" role="radiogroup" aria-label="已有附件处理方式">
+          <div class="policy-title">已有附件行的处理方式：</div>
+          <label class="radio-row">
+            <input type="radio" name="existing-policy" value="append" checked>
+            <span><strong>保留原附件并新增</strong>（推荐，原有历史截图不丢失）</span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="existing-policy" value="replace">
+            <span><strong>替换原附件</strong>（仅保留本次新上传的截图）</span>
+          </label>
+        </div>
         <div id="progress-wrap" class="progress-wrap hidden">
           <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
           <div id="progress-text" class="meta-line"></div>
@@ -72,7 +83,7 @@
       <details class="card">
         <summary class="details-summary">手动补传本地图片到单行「简要展示」（反爬站点或测试可用）</summary>
         <div class="manual-body">
-          <label class="field-label" for="manual-row-select">选择待补传记录（简要展示为空）</label>
+          <label id="manual-row-label" class="field-label" for="manual-row-select">选择待补传记录（简要展示为空）</label>
           <select id="manual-row-select" class="select"></select>
           <label class="field-label" for="manual-file-input">选择本地截图文件（PNG / JPG / WebP，≤ 15 MB）</label>
           <input id="manual-file-input" class="file-input" type="file" accept="image/png,image/jpeg,image/webp">
