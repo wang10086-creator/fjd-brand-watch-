@@ -104,7 +104,31 @@ export function extractCellUrl(val){
 }
 
 export function hasExistingAttachment(val){
- return Array.isArray(val)&&val.some(item=>item&&typeof item==='object'&&typeof item.token==='string'&&item.token.trim().length>0);
+ return normalizeExistingAttachments(val).length>0;
+}
+
+export function normalizeExistingAttachments(val){
+ if(!Array.isArray(val))return [];
+ return val.filter(item=>item&&typeof item==='object'&&typeof item.token==='string'&&item.token.trim().length>0);
+}
+
+export function resolveExistingPolicy({includeNonEmpty=false,existingPolicy=''}={}){
+ if(!includeNonEmpty&&!existingPolicy)return 'skip';
+ if(existingPolicy==='skip'||existingPolicy==='append'||existingPolicy==='replace'){
+  return includeNonEmpty||existingPolicy==='skip'?existingPolicy:'skip';
+ }
+ return includeNonEmpty?'append':'skip';
+}
+
+export function buildNextAttachmentList({existing=[],added,existingPolicy='skip'}={}){
+ const prior=normalizeExistingAttachments(existing);
+ if(existingPolicy==='skip'&&prior.length>0){
+  return {skip:true,attachments:prior,preservedCount:prior.length};
+ }
+ if(existingPolicy==='append'){
+  return {skip:false,attachments:[...prior,added],preservedCount:prior.length};
+ }
+ return {skip:false,attachments:[added],preservedCount:0};
 }
 
 export function resolveTableFields(fieldMetaList){
@@ -241,10 +265,15 @@ export function buildAttachmentFileName(historyId,assetName='screenshot.png'){
 }
 
 // Strictly sequential, readback-verified attachment uploader.
+// Supports existingPolicy:
+// - 'skip': never touch rows that already have attachments;
+// - 'append': preserve all existing attachments and append the new screenshot (verifying both old & new tokens on readback);
+// - 'replace': replace existing attachments on that row with the new screenshot.
 // Never exposes raw Feishu file tokens in returned summary/results.
 export async function uploadMatchedAttachments({
  items=[],
  includeNonEmpty=false,
+ existingPolicy='',
  fetchPng,
  sha256Hex=null,
  createFile=(bytes,name,type)=>new File([bytes],name,{type}),
@@ -255,6 +284,7 @@ export async function uploadMatchedAttachments({
  isCancelled=()=>false,
  now=()=>Date.now()
 }={}){
+ const effectivePolicy=resolveExistingPolicy({includeNonEmpty,existingPolicy});
  const results=[];
  let verified=0;
  let unconfirmed=0;
@@ -277,20 +307,22 @@ export async function uploadMatchedAttachments({
   };
 
   try{
-   if(!includeNonEmpty&&typeof verifyCellValue==='function'){
-    const current=await verifyCellValue(item.recordId);
-    if(hasExistingAttachment(current)){
-     skipped++;
-     report({
-      recordId:item.recordId,
-      historyId:item.historyId||'',
-      assetName:item.screenshot?.assetName||fileName,
-      status:'skipped-existing-attachment',
-      errorCode:null,
-      bytes:0
-     });
-     continue;
-    }
+   const priorExisting=typeof verifyCellValue==='function'
+    ?normalizeExistingAttachments(await verifyCellValue(item.recordId))
+    :[];
+   if(effectivePolicy==='skip'&&priorExisting.length>0){
+    skipped++;
+    report({
+     recordId:item.recordId,
+     historyId:item.historyId||'',
+     assetName:item.screenshot?.assetName||fileName,
+     status:'skipped-existing-attachment',
+     existingPolicy:effectivePolicy,
+     preservedCount:priorExisting.length,
+     errorCode:null,
+     bytes:0
+    });
+    continue;
    }
 
    const bytes=await fetchPng(item.screenshot.path,item);
@@ -301,6 +333,8 @@ export async function uploadMatchedAttachments({
      historyId:item.historyId||'',
      assetName:item.screenshot?.assetName||fileName,
      status:'failed',
+     existingPolicy:effectivePolicy,
+     preservedCount:priorExisting.length,
      errorCode:'invalid-png-bytes',
      bytes:bytes?.length||0
     });
@@ -316,6 +350,8 @@ export async function uploadMatchedAttachments({
       historyId:item.historyId||'',
       assetName:item.screenshot?.assetName||fileName,
       status:'failed',
+      existingPolicy:effectivePolicy,
+      preservedCount:priorExisting.length,
       errorCode:'png-sha256-mismatch',
       bytes:bytes.length
      });
@@ -332,6 +368,8 @@ export async function uploadMatchedAttachments({
      historyId:item.historyId||'',
      assetName:item.screenshot?.assetName||fileName,
      status:'failed',
+     existingPolicy:effectivePolicy,
+     preservedCount:priorExisting.length,
      errorCode:'empty-upload-token',
      bytes:bytes.length
     });
@@ -345,12 +383,28 @@ export async function uploadMatchedAttachments({
     type:'image/png',
     timeStamp:now()
    };
-   await setCellValue(item.recordId,[attachmentObj]);
+   const nextPlan=buildNextAttachmentList({
+    existing:priorExisting,
+    added:attachmentObj,
+    existingPolicy:effectivePolicy
+   });
+   await setCellValue(item.recordId,nextPlan.attachments);
 
    let confirmed=false;
+   let readbackError='readback-token-not-found';
    if(typeof verifyCellValue==='function'){
-    const after=await verifyCellValue(item.recordId);
-    confirmed=Array.isArray(after)&&after.some(a=>a&&a.token===attachmentObj.token);
+    const after=normalizeExistingAttachments(await verifyCellValue(item.recordId));
+    const hasNew=after.some(a=>a.token===attachmentObj.token);
+    if(!hasNew){
+     confirmed=false;
+     readbackError='readback-token-not-found';
+    }else if(effectivePolicy==='append'&&priorExisting.some(old=>!after.some(a=>a.token===old.token))){
+     confirmed=false;
+     readbackError='readback-existing-attachment-lost';
+    }else{
+     confirmed=true;
+     readbackError=null;
+    }
    }
 
    if(confirmed){
@@ -360,6 +414,8 @@ export async function uploadMatchedAttachments({
      historyId:item.historyId||'',
      assetName:item.screenshot?.assetName||fileName,
      status:'verified',
+     existingPolicy:effectivePolicy,
+     preservedCount:nextPlan.preservedCount,
      errorCode:null,
      bytes:bytes.length
     });
@@ -370,7 +426,9 @@ export async function uploadMatchedAttachments({
      historyId:item.historyId||'',
      assetName:item.screenshot?.assetName||fileName,
      status:'unconfirmed',
-     errorCode:'readback-token-not-found',
+     existingPolicy:effectivePolicy,
+     preservedCount:nextPlan.preservedCount,
+     errorCode:readbackError,
      bytes:bytes.length
     });
    }
@@ -381,6 +439,8 @@ export async function uploadMatchedAttachments({
     historyId:item.historyId||'',
     assetName:item.screenshot?.assetName||fileName,
     status:'failed',
+    existingPolicy:effectivePolicy,
+    preservedCount:0,
     errorCode:String(err?.code||err?.message||'upload-failed').slice(0,80),
     bytes:0
    });
@@ -388,6 +448,7 @@ export async function uploadMatchedAttachments({
  }
 
  return {
+  existingPolicy:effectivePolicy,
   attempted:results.length,
   verified,
   unconfirmed,

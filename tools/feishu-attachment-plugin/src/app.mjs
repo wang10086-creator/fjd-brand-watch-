@@ -3,11 +3,14 @@ import {
  DEFAULT_TABLE_ID,
  FIELD_NAMES,
  buildAttachmentFileName,
+ buildNextAttachmentList,
  detectAllowedImageType,
  extractCellText,
  extractCellUrl,
  hasExistingAttachment,
  matchRowsToScreenshots,
+ normalizeExistingAttachments,
+ resolveExistingPolicy,
  resolveTableFields,
  uploadMatchedAttachments
 } from './matcher.mjs';
@@ -35,10 +38,12 @@ const ui={
  uploadBtn:$('upload-btn'),
  cancelBtn:$('cancel-btn'),
  overwriteToggle:$('overwrite-toggle'),
+ existingPolicyBox:$('existing-policy-box'),
  progressWrap:$('progress-wrap'),
  progressBar:$('progress-bar'),
  progressText:$('progress-text'),
  matchList:$('match-list'),
+ manualRowLabel:$('manual-row-label'),
  manualRowSelect:$('manual-row-select'),
  manualFileInput:$('manual-file-input'),
  manualUploadBtn:$('manual-upload-btn'),
@@ -242,6 +247,24 @@ function renderFieldStatus(info){
  }
 }
 
+function getSelectedExistingPolicy(){
+ const includeNonEmpty=Boolean(ui.overwriteToggle.checked);
+ if(!includeNonEmpty)return 'skip';
+ const checked=document.querySelector('input[name="existing-policy"]:checked');
+ return resolveExistingPolicy({includeNonEmpty:true,existingPolicy:checked?.value||'append'});
+}
+
+function syncPolicyUi(){
+ const includeNonEmpty=Boolean(ui.overwriteToggle.checked);
+ ui.existingPolicyBox.classList.toggle('hidden',!includeNonEmpty);
+ const policy=getSelectedExistingPolicy();
+ ui.manualRowLabel.textContent=policy==='append'
+  ?'选择目标记录（已有附件行将保留原附件并新增）'
+  :policy==='replace'
+   ?'选择目标记录（已有附件行将替换原附件）'
+   :'选择待补传记录（简要展示为空）';
+}
+
 function updateUploadButton(){
  const count=state.selectedIds.size;
  const canWrite=Boolean(state.fieldsInfo?.valid&&count>0&&!state.uploading);
@@ -251,19 +274,21 @@ function updateUploadButton(){
 
 function renderManualRowSelector(){
  ui.manualRowSelect.innerHTML='';
- const emptyRows=state.rows.filter(r=>!r.hasAttachment);
- if(!emptyRows.length){
+ const includeNonEmpty=Boolean(ui.overwriteToggle.checked);
+ const candidates=includeNonEmpty?state.rows:state.rows.filter(r=>!r.hasAttachment);
+ if(!candidates.length){
   const opt=document.createElement('option');
   opt.value='';
-  opt.textContent='当前表没有「简要展示」为空的记录';
+  opt.textContent=includeNonEmpty?'当前表暂无可操作记录':'当前表没有「简要展示」为空的记录';
   ui.manualRowSelect.appendChild(opt);
   ui.manualUploadBtn.disabled=true;
   return;
  }
- for(const r of emptyRows.slice(0,200)){
+ for(const r of candidates.slice(0,200)){
   const opt=document.createElement('option');
   opt.value=r.recordId;
-  const label=[r.historyId||r.recordId,r.url?r.url.slice(0,48):''].filter(Boolean).join(' · ');
+  const tag=r.hasAttachment?'[已有附件]':'';
+  const label=[r.historyId||r.recordId,tag,r.url?r.url.slice(0,44):''].filter(Boolean).join(' · ');
   opt.textContent=label;
   ui.manualRowSelect.appendChild(opt);
  }
@@ -296,6 +321,7 @@ function renderMatchList(resultByRecord=new Map()){
   return;
  }
 
+ const policy=getSelectedExistingPolicy();
  const matchLabelMap={sourceId:'按云端线索键',historyId:'按 ID',url:'按 URL'};
  for(const item of scan.matched){
   const rowEl=document.createElement('div');
@@ -331,16 +357,25 @@ function renderMatchList(resultByRecord=new Map()){
   matchBadge.textContent=matchLabelMap[item.matchedBy]||item.matchedBy;
   title.appendChild(matchBadge);
 
+  if(item.hasAttachment){
+   const existingBadge=document.createElement('span');
+   existingBadge.className=`badge ${policy==='replace'?'badge-err':'badge-warn'}`;
+   existingBadge.textContent=policy==='replace'?'已有附件 · 将替换':'已有附件 · 将保留并新增';
+   title.appendChild(existingBadge);
+  }
+
   const outcome=resultByRecord.get(item.recordId);
   if(outcome){
    const st=document.createElement('span');
    st.className=`badge ${outcome.status==='verified'?'badge-ok':outcome.status==='skipped-existing-attachment'?'badge-warn':'badge-err'}`;
    st.textContent=outcome.status==='verified'
-    ?'已上传并回读确认'
+    ?(outcome.existingPolicy==='append'&&outcome.preservedCount>0
+     ?`已保留原 ${outcome.preservedCount} 个并新增确认`
+     :'已上传并回读确认')
     :outcome.status==='skipped-existing-attachment'
      ?'已有附件已跳过'
      :outcome.status==='unconfirmed'
-      ?'回读未确认'
+      ?`回读未确认(${outcome.errorCode||'err'})`
       :`失败(${outcome.errorCode||'err'})`;
    title.appendChild(st);
   }
@@ -384,12 +419,14 @@ async function loadTableAndManifest(tableId){
  state.scanResult=null;
  state.selectedIds.clear();
  ui.scanSummary.textContent='未扫描';
+ syncPolicyUi();
  updateUploadButton();
  renderMatchList();
 
  updateReceipt({
   mode:state.mode,
   tableId:state.activeTableId,
+  existingPolicy:getSelectedExistingPolicy(),
   fieldsValid:state.fieldsInfo.valid,
   fieldErrors:state.fieldsInfo.errors,
   attachmentFieldId:state.fieldsInfo.attachmentFieldId,
@@ -413,6 +450,7 @@ async function runScan(){
    hasAttachment:hasExistingAttachment(rec.fields?.[f.attachmentFieldId])
   }));
   const includeNonEmpty=Boolean(ui.overwriteToggle.checked);
+  const policy=getSelectedExistingPolicy();
   const scan=matchRowsToScreenshots({
    rows:state.rows,
    manifestItems:state.manifest.items,
@@ -420,7 +458,8 @@ async function runScan(){
   });
   state.scanResult=scan;
   state.selectedIds=new Set(scan.matched.map(m=>m.recordId));
-  ui.scanSummary.textContent=`共 ${state.rows.length} 行 · 待补传 ${scan.matched.length} · 已有附件 ${scan.alreadyFilled.length} · 无匹配 ${scan.unmatched.length}`;
+  ui.scanSummary.textContent=`共 ${state.rows.length} 行 · 可上传 ${scan.matched.length} · 跳过已有 ${scan.alreadyFilled.length} · 无匹配 ${scan.unmatched.length}`;
+  syncPolicyUi();
   renderMatchList();
   renderManualRowSelector();
   updateUploadButton();
@@ -428,6 +467,7 @@ async function runScan(){
    action:'scan',
    mode:state.mode,
    tableId:state.activeTableId,
+   existingPolicy:policy,
    totalRows:state.rows.length,
    matchedCount:scan.matched.length,
    alreadyFilledCount:scan.alreadyFilled.length,
@@ -447,11 +487,14 @@ async function runBatchUpload(){
  const targets=state.scanResult.matched.filter(m=>state.selectedIds.has(m.recordId));
  if(!targets.length)return;
 
+ const policy=getSelectedExistingPolicy();
  state.uploading=true;
  state.cancelRequested=false;
  ui.scanBtn.disabled=true;
  ui.refreshBtn.disabled=true;
  ui.tableSelect.disabled=true;
+ ui.overwriteToggle.disabled=true;
+ for(const r of document.querySelectorAll('input[name="existing-policy"]'))r.disabled=true;
  ui.cancelBtn.classList.remove('hidden');
  ui.progressWrap.classList.remove('hidden');
  ui.progressBar.style.width='0%';
@@ -466,6 +509,7 @@ async function runBatchUpload(){
  const summary=await uploadMatchedAttachments({
   items:targets,
   includeNonEmpty:Boolean(ui.overwriteToggle.checked),
+  existingPolicy:policy,
   fetchPng:relPath=>state.backend.fetchPngBytes(relPath),
   sha256Hex:computeSha256Hex,
   uploadFile:file=>state.backend.uploadFile(file),
@@ -485,6 +529,8 @@ async function runBatchUpload(){
  ui.cancelBtn.classList.add('hidden');
  ui.refreshBtn.disabled=false;
  ui.tableSelect.disabled=false;
+ ui.overwriteToggle.disabled=false;
+ for(const r of document.querySelectorAll('input[name="existing-policy"]'))r.disabled=false;
  ui.scanBtn.disabled=false;
  for(const res of summary.results){
   if(res.status==='verified'||res.status==='skipped-existing-attachment'){
@@ -514,6 +560,7 @@ async function runManualLocalUpload(){
   return;
  }
 
+ const policy=getSelectedExistingPolicy();
  state.uploading=true;
  ui.manualUploadBtn.disabled=true;
  ui.manualStatus.textContent='正在校验图片并上传附件…';
@@ -525,9 +572,9 @@ async function runManualLocalUpload(){
   }
   const tableId=state.activeTableId;
   const attFieldId=state.fieldsInfo.attachmentFieldId;
-  const current=await state.backend.getAttachmentCell(tableId,attFieldId,recordId);
-  if(hasExistingAttachment(current)&&!ui.overwriteToggle.checked){
-   throw new Error('该行「简要展示」已有附件，默认不覆盖');
+  const priorExisting=normalizeExistingAttachments(await state.backend.getAttachmentCell(tableId,attFieldId,recordId));
+  if(policy==='skip'&&priorExisting.length>0){
+   throw new Error('该行「简要展示」已有附件，默认不操作（请先勾选上方允许包含已有附件的行）');
   }
   const row=state.rows.find(r=>r.recordId===recordId);
   const ext=mime==='image/png'?'png':mime==='image/jpeg'?'jpg':'webp';
@@ -535,18 +582,27 @@ async function runManualLocalUpload(){
   const uploadBlob=new File([bytes],safeName,{type:mime});
   const token=await state.backend.uploadFile(uploadBlob);
   const attObj={token,size:bytes.length,name:safeName,type:mime,timeStamp:Date.now()};
-  await state.backend.setAttachmentCell(tableId,attFieldId,recordId,[attObj]);
-  const after=await state.backend.getAttachmentCell(tableId,attFieldId,recordId);
-  const verified=Array.isArray(after)&&after.some(a=>a&&a.token===token);
+  const nextPlan=buildNextAttachmentList({existing:priorExisting,added:attObj,existingPolicy:policy});
+  await state.backend.setAttachmentCell(tableId,attFieldId,recordId,nextPlan.attachments);
+  const after=normalizeExistingAttachments(await state.backend.getAttachmentCell(tableId,attFieldId,recordId));
+  const hasNew=after.some(a=>a.token===token);
+  const keptOld=policy!=='append'||priorExisting.every(old=>after.some(a=>a.token===old.token));
+  const verified=hasNew&&keptOld;
   ui.manualStatus.textContent=verified
-   ?`上传成功并已回读确认（${safeName}，${Math.round(bytes.length/1024)} KB）`
-   :'已提交上传，但回读未确认，请刷新表格核查。';
+   ?(policy==='append'&&nextPlan.preservedCount>0
+    ?`上传成功并已回读确认（保留原有 ${nextPlan.preservedCount} 个附件，新增 ${safeName}，${Math.round(bytes.length/1024)} KB）`
+    :`上传成功并已回读确认（${safeName}，${Math.round(bytes.length/1024)} KB）`)
+   :!keptOld
+    ?'已提交上传，但回读检测到原有附件未完整保留，请刷新表格核查。'
+    :'已提交上传，但回读未确认，请刷新表格核查。';
   updateReceipt({
    action:'manual-local-upload',
    mode:state.mode,
    tableId,
    recordId,
    historyId:row?.historyId||'',
+   existingPolicy:policy,
+   preservedCount:nextPlan.preservedCount,
    fileName:safeName,
    bytes:bytes.length,
    verified
@@ -557,7 +613,7 @@ async function runManualLocalUpload(){
   }
  }catch(err){
   ui.manualStatus.textContent=`上传失败：${err.message}`;
-  updateReceipt({action:'manual-local-upload-error',recordId,error:err.message});
+  updateReceipt({action:'manual-local-upload-error',recordId,existingPolicy:policy,error:err.message});
  }finally{
   state.uploading=false;
   syncManualUploadBtn();
@@ -568,6 +624,7 @@ async function runManualLocalUpload(){
 async function init(){
  const canonicalPluginUrl=window.location.href.split('?')[0].split('#')[0];
  ui.pluginUrlInput.value=canonicalPluginUrl;
+ syncPolicyUi();
 
  if(DEMO_MODE){
   state.mode='demo';
@@ -640,7 +697,20 @@ ui.refreshBtn.addEventListener('click',async()=>{
  await runScan();
 });
 ui.scanBtn.addEventListener('click',()=>runScan());
-ui.overwriteToggle.addEventListener('change',()=>runScan());
+ui.overwriteToggle.addEventListener('change',()=>{
+ syncPolicyUi();
+ runScan();
+});
+for(const radio of document.querySelectorAll('input[name="existing-policy"]')){
+ radio.addEventListener('change',()=>{
+  syncPolicyUi();
+  renderMatchList();
+  renderManualRowSelector();
+  if(state.receipt&&typeof state.receipt==='object'){
+   updateReceipt({...state.receipt,existingPolicy:getSelectedExistingPolicy()});
+  }
+ });
+}
 ui.uploadBtn.addEventListener('click',()=>runBatchUpload());
 ui.cancelBtn.addEventListener('click',()=>{state.cancelRequested=true;});
 ui.manualRowSelect.addEventListener('change',syncManualUploadBtn);
