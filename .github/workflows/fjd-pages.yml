@@ -4,7 +4,7 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_run:
-    workflows: [发布已确认飞书日报链接]
+    workflows: [发布已确认飞书日报链接, 丰疆下游交付（入表→归档→简报）]
     types: [completed]
     branches: [main]
 permissions:
@@ -29,12 +29,42 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: 校验下游触发是否确有新截图需同步 Pages
+        id: sync_gate
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.name == '丰疆下游交付（入表→归档→简报）'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import {appendFileSync} from 'node:fs';
+          import {listLeadScreenshotAssets} from './cloud/lead-screenshot.mjs';
+          const out=v=>appendFileSync(process.env.GITHUB_OUTPUT,`skip=${v}\n`);
+          try{
+           const releaseItems=await listLeadScreenshotAssets({repository:process.env.GITHUB_REPOSITORY,token:process.env.GITHUB_TOKEN});
+           const releaseNames=releaseItems.map(i=>i.assetName).sort();
+           const liveRes=await fetch('https://wang10086-creator.github.io/fjd-brand-watch-/lead-screenshots/index.json?t='+Date.now(),{redirect:'error',signal:AbortSignal.timeout(15000)});
+           if(!liveRes.ok){out('false');process.exit(0);}
+           const liveDoc=await liveRes.json();
+           const liveNames=(Array.isArray(liveDoc?.items)?liveDoc.items:[]).map(i=>i?.assetName).filter(Boolean).sort();
+           const unchanged=JSON.stringify(releaseNames)===JSON.stringify(liveNames);
+           console.log(JSON.stringify({releaseCount:releaseNames.length,liveCount:liveNames.length,skip:unchanged}));
+           out(unchanged?'true':'false');
+          }catch(err){
+           console.log(JSON.stringify({syncGateFallback:'deploy',reason:err?.message||'check-failed'}));
+           out('false');
+          }
+          JS
+      - name: 构建飞书自定义截图附件插件
+        if: steps.sync_gate.outputs.skip != 'true'
+        run: npm install --prefix tools/feishu-attachment-plugin --ignore-scripts --no-audit --no-fund --no-save && node tools/feishu-attachment-plugin/build.mjs
       - name: 校验并组装镜像资产
+        if: steps.sync_gate.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node cloud/pages-mirrors.mjs
       - name: 核实静态工件发布设置
         id: source
+        if: steps.sync_gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -46,21 +76,21 @@ jobs:
             echo "::notice::Pages 尚使用分支发布。网站继续沿用旧发布方式；管理员切换 Source 为 GitHub Actions 后才启用独立资产存储。"
           fi
       - uses: actions/configure-pages@v5
-        if: steps.source.outputs.ready == 'true'
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true'
       - uses: actions/upload-pages-artifact@v3
-        if: steps.source.outputs.ready == 'true'
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true'
         with:
           path: _site
       - uses: actions/deploy-pages@v4
-        if: steps.source.outputs.ready == 'true'
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true'
         id: deploy
       - name: 回读线上版本及生产完整快照
-        if: steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node cloud/verify-published-snapshot.mjs
-      - name: 核对公开日报链接映射
-        if: steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
+      - name: 核对公开日报链接映射与飞书截图插件回读
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
         run: |
           node --input-type=module <<'JS'
           import {readFile} from 'node:fs/promises';
@@ -68,9 +98,14 @@ jobs:
           const response=await fetch('https://wang10086-creator.github.io/fjd-brand-watch-/assets/feishu-daily-archives.json?version='+process.env.GITHUB_SHA,{redirect:'error',signal:AbortSignal.timeout(20000)});
           if(!response.ok||!Buffer.from(await response.arrayBuffer()).equals(expected))throw Error('公开日报链接映射尚未回读确认');
           console.log('公开日报链接映射字节回读一致');
+          for(const rel of ['feishu-attachment-plugin/index.html','feishu-attachment-plugin/app.bundle.js','lead-screenshots/index.json']){
+           const r=await fetch('https://wang10086-creator.github.io/fjd-brand-watch-/'+rel+'?version='+process.env.GITHUB_SHA,{redirect:'error',signal:AbortSignal.timeout(20000)});
+           if(!r.ok)throw Error('飞书截图插件产物回读失败: '+rel+' HTTP '+r.status);
+          }
+          console.log('飞书自定义截图附件插件及清单回读确认');
           JS
       - name: 部署成功后回收过期独立资产
-        if: steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
+        if: steps.sync_gate.outputs.skip != 'true' && steps.source.outputs.ready == 'true' && steps.deploy.conclusion == 'success'
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

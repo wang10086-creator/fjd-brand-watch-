@@ -22,5 +22,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund && npm test
       - name: 准备 HTML 单页工具
         run: npm ci --prefix cloud/mirror-tool --ignore-scripts --no-audit --no-fund && node cloud/mirror-tool/prepare.mjs
+      - name: 构建飞书自定义截图附件插件
+        run: npm install --prefix tools/feishu-attachment-plugin --ignore-scripts --no-audit --no-fund --no-save && node tools/feishu-attachment-plugin/build.mjs
       - name: 归档、回执、完整清单与图表检查
         run: python3 -m unittest discover -s cloud -p 'test_*.py'

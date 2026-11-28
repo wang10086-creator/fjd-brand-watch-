@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>丰疆线索截图附件助手（飞书自定义插件）</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="app-header">
+      <div class="title-row">
+        <h1>线索截图附件助手</h1>
+        <span id="env-badge" class="badge badge-muted">连接检查中…</span>
+      </div>
+      <p class="subtitle">将云端留证截图以真实附件写入原「简要展示」列（不改表结构、不覆盖已有附件）</p>
+    </header>
+
+    <section id="standalone-banner" class="card card-info hidden">
+      <h2>安装到飞书多维表格</h2>
+      <ol class="steps">
+        <li>打开飞书「历史监控线索表」，点击右上角 <strong>插件 / 扩展</strong> 图标。</li>
+        <li>进入底部 <strong>自定义插件 → + 新增插件</strong>。</li>
+        <li>插件名称填 <code>线索截图附件助手</code>，服务地址填下方地址并确定：</li>
+      </ol>
+      <div class="copy-row">
+        <input id="plugin-url-input" class="input-mono" type="text" readonly>
+        <button id="copy-url-btn" class="btn btn-secondary" type="button">复制地址</button>
+      </div>
+      <div class="btn-row">
+        <button id="retry-connect-btn" class="btn btn-primary" type="button">重新连接飞书</button>
+        <a id="demo-link" class="btn btn-ghost" href="?demo=1">打开离线演示模式</a>
+      </div>
+    </section>
+
+    <section id="demo-banner" class="card card-warn hidden">
+      <strong>离线演示模式（?demo=1）</strong>：使用内存模拟表格与合成 PNG，不会读写任何真实飞书数据。
+    </section>
+
+    <section id="main-panel" class="stack hidden">
+      <div class="card">
+        <div class="row-between">
+          <label class="field-label" for="table-select">当前数据表</label>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+        </div>
+        <select id="table-select" class="select"></select>
+        <div id="field-status" class="status-grid"></div>
+        <div id="index-status" class="meta-line">正在读取云端截图清单…</div>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <h2>自动匹配云端截图</h2>
+          <span id="scan-summary" class="meta-pill">未扫描</span>
+        </div>
+        <div class="btn-row">
+          <button id="scan-btn" class="btn btn-primary" type="button">扫描待补传行</button>
+          <button id="upload-btn" class="btn btn-success" type="button" disabled>一键上传选中截图</button>
+          <button id="cancel-btn" class="btn btn-danger hidden" type="button">取消</button>
+        </div>
+        <label class="checkbox-row">
+          <input id="overwrite-toggle" type="checkbox">
+          <span>允许包含已有附件的行（默认关闭，绝不覆盖历史附件）</span>
+        </label>
+        <div id="progress-wrap" class="progress-wrap hidden">
+          <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+          <div id="progress-text" class="meta-line"></div>
+        </div>
+        <div id="match-list" class="match-list"></div>
+      </div>
+
+      <details class="card">
+        <summary class="details-summary">手动补传本地图片到单行「简要展示」（反爬站点或测试可用）</summary>
+        <div class="manual-body">
+          <label class="field-label" for="manual-row-select">选择待补传记录（简要展示为空）</label>
+          <select id="manual-row-select" class="select"></select>
+          <label class="field-label" for="manual-file-input">选择本地截图文件（PNG / JPG / WebP，≤ 15 MB）</label>
+          <input id="manual-file-input" class="file-input" type="file" accept="image/png,image/jpeg,image/webp">
+          <button id="manual-upload-btn" class="btn btn-secondary" type="button" disabled>上传本地图片到该行「简要展示」</button>
+          <div id="manual-status" class="meta-line"></div>
+        </div>
+      </details>
+
+      <div class="card">
+        <div class="row-between">
+          <h2>执行回执（无敏感信息）</h2>
+          <button id="copy-receipt-btn" class="btn btn-ghost btn-sm" type="button">复制 JSON</button>
+        </div>
+        <pre id="receipt-box" class="receipt-box">{}</pre>
+      </div>
+    </section>
+  </div>
+  <script type="module" src="./app.bundle.js"></script>
+</body>
+</html>
