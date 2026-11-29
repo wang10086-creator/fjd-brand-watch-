@@ -1,31 +1,41 @@
 name: 丰疆下游交付（入表→归档→简报）
 on:
-  # 下游唯一交付日程（北京时间 10:00 = UTC 02:00，外加避峰补偿点 10:13/10:37/10:53）；
-  # 定时触发恒定仅执行 mode=preview（归档+生成预览，绝不自动发群），群简报须经人工核对后手动 confirm-send。
+  # 下游唯一交付日程（北京时间 10:00 = UTC 02:00，外加避峰补偿点 10:13/10:37/10:53 及午间兜底 11:23/12:23/14:23）；
+  # 定时触发恒定仅执行 mode=preview（入表+归档+生成预览，绝不绕过归档自动发群）；
+  # 群简报仅在手动 confirm-send 或飞书归档完成回调 archive-and-send（校验当日封版 checksum + 正式文档链接）时发送。
   schedule:
     - cron: '0 2 * * *'
     - cron: '13,37,53 2 * * *'
+    - cron: '23 3,4,6 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'preview 预览并保存待发状态（不发群）；confirm-send 按确认日期与校验值发群；index-backfill 已有文档仅补索引；replay-preview 历史样本隔离回放'
+        description: 'preview 预览并保存待发状态（不发群）；confirm-send 人工确认发群；index-backfill 已有文档仅补索引；archive-and-send 飞书归档完成回调后自动补索引并带链接发群；replay-preview 历史样本隔离回放'
         type: choice
         default: preview
-        options: [preview, confirm-send, index-backfill, replay-preview]
+        options: [preview, confirm-send, index-backfill, archive-and-send, replay-preview]
       report_day:
         description: '北京时间日报归属日 YYYY-MM-DD（留空默认今日；历史回放可填已有封版日如 2026-11-14）'
         required: false
         type: string
       confirm_checksum:
-        description: '仅 confirm-send 必填：与预览一致的 64 位 formalChecksum（日期或版本不匹配立即拦截）'
+        description: 'confirm-send 或 archive-and-send 必填：与封版一致的 64 位 formalChecksum（日期或版本不匹配立即拦截）'
         required: false
         type: string
       archive_receipt:
-        description: '仅 index-backfill 选填：已核对的 tblUcSezDdVSfWsa 最小 JSON 回执（只补索引，不新建文档）'
+        description: 'index-backfill / archive-and-send 选填：已核对的 tblUcSezDdVSfWsa 最小 JSON 回执（与下方扁平字段二选一）'
+        required: false
+        type: string
+      archive_record_id:
+        description: '飞书归档回调免转义扁平字段：tblUcSezDdVSfWsa 新建记录 ID（rec...）'
+        required: false
+        type: string
+      archive_document_url:
+        description: '飞书归档回调免转义扁平字段：当日正式飞书文档链接（https://fjdynamics.feishu.cn/docx/...）'
         required: false
         type: string
       allow_pending_archive:
-        description: '默认 false（须先核验正式日报链接）；仅在明确允许待归档发群时勾选'
+        description: '仅 confirm-send 有效，默认 false（须先核验正式日报链接）；archive-and-send 强制忽略并要求已核验归档链接'
         required: false
         type: boolean
         default: false
@@ -74,5 +84,7 @@ jobs:
           FJD_CONFIRM_DAY: ${{ inputs.report_day }}
           FJD_CONFIRM_CHECKSUM: ${{ inputs.confirm_checksum }}
           FJD_ARCHIVE_RECEIPT: ${{ inputs.archive_receipt }}
+          FJD_ARCHIVE_RECORD_ID: ${{ inputs.archive_record_id }}
+          FJD_ARCHIVE_DOCUMENT_URL: ${{ inputs.archive_document_url }}
           FJD_ALLOW_PENDING_ARCHIVE: ${{ inputs.allow_pending_archive }}
         run: node cloud/downstream-pipeline.mjs

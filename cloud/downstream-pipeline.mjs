@@ -27,6 +27,7 @@ import {createStateHistoryIdAllocator,createUnconfiguredTableReadbackAdapter,run
 import {createLiveLeadEnricher} from './lead-screenshot.mjs';
 import {
  ARCHIVE_MAP_PATH,
+ buildArchiveReceiptFromInputs,
  createUnconfiguredArchiveAdapter,
  createWebhookArchiveAdapter,
  publishArchiveReceipt,
@@ -48,6 +49,8 @@ export async function runDownstreamPipeline({
  archiveAdapter=createUnconfiguredArchiveAdapter(),
  indexPublisher=null,
  archiveReceiptInput=null,
+ archiveRecordId='',
+ archiveDocumentUrl='',
  tableWebhookUrl='',
  tableEntryPaused=false,
  retryTableSourceId='',
@@ -69,6 +72,7 @@ export async function runDownstreamPipeline({
  dryRun=false
 }={}){
  const replay=mode==='replay'||mode==='replay-preview';
+ const archiveAndSend=mode==='archive-and-send';
  const effectiveDryRun=Boolean(dryRun||replay);
  const todayBj=currentBeijingDay||beijingToday(now());
  const day=targetDay||todayBj;
@@ -144,6 +148,59 @@ export async function runDownstreamPipeline({
   };
  }
 
+ // Resolve optional archive receipt from JSON or flat Feishu callback inputs.
+ let effectiveArchiveReceipt=null;
+ let archiveReceiptError=null;
+ try{
+  effectiveArchiveReceipt=buildArchiveReceiptFromInputs({
+   archiveReceiptInput,
+   reportDay:source.report_day,
+   archiveRecordId,
+   archiveDocumentUrl
+  });
+ }catch(error){
+  archiveReceiptError=error?.message||'archive-receipt-invalid';
+ }
+ if(archiveReceiptError&&!archiveAndSend){
+  throw Error(archiveReceiptError);
+ }
+
+ // Fail-closed pre-gates for automatic post-archive callback ('archive-and-send'):
+ // reject invalid/mismatched/historical callbacks BEFORE any archive index write or brief send.
+ const effectiveConfirmDay=String(confirmDay||'').trim();
+ const effectiveConfirmChecksum=String(confirmChecksum||'').trim();
+ if(archiveAndSend){
+  let blockReason=null;
+  if(source.isHistoricalReplay||source.report_day<todayBj){
+   blockReason='historical-brief-backfill-forbidden';
+  }else if(effectiveConfirmDay!==source.report_day){
+   blockReason='confirm-day-mismatch';
+  }else if(effectiveConfirmChecksum!==source.formalChecksum){
+   blockReason='confirm-checksum-mismatch';
+  }else if(archiveReceiptError){
+   blockReason=archiveReceiptError;
+  }else if(!effectiveArchiveReceipt){
+   blockReason='archive-receipt-required-for-auto-send';
+  }else if(effectiveArchiveReceipt.report_day!==source.report_day){
+   blockReason='archive-receipt-day-mismatch';
+  }
+  if(blockReason){
+   return {
+    action:'blocked',
+    reason:blockReason,
+    mode,
+    dryRun:effectiveDryRun,
+    isHistoricalReplay:source.isHistoricalReplay,
+    statePersistence,
+    ...sanitizeDownstreamSummary(versionState,{
+     counts:source.counts,
+     coverage:source.coverage,
+     coverageIncomplete:source.coverageIncomplete
+    })
+   };
+  }
+ }
+
  // Load current public archive map (read-only array of {report_day, document_url, archive_status}).
  let mapRows=archiveMapRows;
  const resolvedMapPath=archiveMapPath||resolve(REPO_ROOT,ARCHIVE_MAP_PATH);
@@ -155,30 +212,43 @@ export async function runDownstreamPipeline({
   }
  }
 
- // Stage 1: 线索入表 (skipped if already completed for this version; paused cleanly if unconfigured).
- const hasManifestHydration=(source.leads||[]).some(l=>l.kind==='new'&&l.tableHydration);
- const effectiveAllocateHistoryId=typeof allocateHistoryId==='function'
-  ?allocateHistoryId
-  :hasManifestHydration
-   ?createStateHistoryIdAllocator({state,existingRows:existingTableRows})
-   :null;
- const tableResult=await runTableEntryStage({
-  source,
-  state,
-  versionState,
-  webhookUrl:tableEntryPaused?'':tableWebhookUrl,
-  retrySourceId:effectiveDryRun?'':String(retryTableSourceId||'').trim(),
-  leadEnricher:effectiveDryRun?null:leadEnricher,
-  readbackAdapter:tableReadbackAdapter,
-  existingRows:existingTableRows,
-  ledgerRowsByKey,
-  allocateHistoryId:effectiveAllocateHistoryId,
-  fetcher,
-  persist,
-  now,
-  dryRun:effectiveDryRun,
-  maxLiveWrites:maxLiveTableWrites
- });
+ // Stage 1: 线索入表 (skipped cleanly in archive-and-send callback so Stage 1 stays owned by preview slots).
+ let tableResult;
+ if(archiveAndSend){
+  tableResult={
+   stage:'tableEntry',
+   status:versionState.tableEntry.status,
+   skipped:true,
+   liveWrites:0,
+   webhookConfigured:Boolean(tableWebhookUrl&&!tableEntryPaused),
+   readbackConfigured:Boolean(tableReadbackAdapter?.configured),
+   audit:[]
+  };
+ }else{
+  const hasManifestHydration=(source.leads||[]).some(l=>l.kind==='new'&&l.tableHydration);
+  const effectiveAllocateHistoryId=typeof allocateHistoryId==='function'
+   ?allocateHistoryId
+   :hasManifestHydration
+    ?createStateHistoryIdAllocator({state,existingRows:existingTableRows})
+    :null;
+  tableResult=await runTableEntryStage({
+   source,
+   state,
+   versionState,
+   webhookUrl:tableEntryPaused?'':tableWebhookUrl,
+   retrySourceId:effectiveDryRun?'':String(retryTableSourceId||'').trim(),
+   leadEnricher:effectiveDryRun?null:leadEnricher,
+   readbackAdapter:tableReadbackAdapter,
+   existingRows:existingTableRows,
+   ledgerRowsByKey,
+   allocateHistoryId:effectiveAllocateHistoryId,
+   fetcher,
+   persist,
+   now,
+   dryRun:effectiveDryRun,
+   maxLiveWrites:maxLiveTableWrites
+  });
+ }
 
  // Stage 2: 日报归档 (index-only backfill if doc exists; skipped if verified; paused cleanly if unconfigured).
  const archiveResult=await runArchiveStage({
@@ -187,23 +257,29 @@ export async function runDownstreamPipeline({
   archiveMapRows:mapRows,
   archiveAdapter,
   indexPublisher,
-  archiveReceiptInput,
+  archiveReceiptInput:effectiveArchiveReceipt,
   persist,
   now,
   dryRun:effectiveDryRun
  });
 
- // Stage 3: 群简报预览 / 人工确认发送 (never sends without matching day + formalChecksum).
+ // Stage 3: 群简报预览 / 确认发送 / 归档核验后自动发送 (never sends without matching day + formalChecksum).
  const effectiveMapRows=archiveResult.updatedMapRows||(Array.isArray(archiveMapRows)?archiveMapRows:null);
+ const briefMode=(mode==='confirm-send'||mode==='send'||archiveAndSend)?'confirm-send':'preview';
+ const effectiveConfirmSend=archiveAndSend?true:Boolean(confirmSend);
+ const effectiveAllowPendingArchive=archiveAndSend?false:Boolean(allowPendingArchive);
+ const effectiveConfirmActor=archiveAndSend
+  ?(confirmActor&&confirmActor!=='manual-workflow-dispatch'?`${confirmActor}:feishu-archive-callback`:'feishu-archive-callback')
+  :confirmActor;
  const briefResult=await runBriefStage({
   source,
   versionState,
-  mode:mode==='confirm-send'||mode==='send'?'confirm-send':'preview',
-  confirmSend:Boolean(confirmSend),
-  confirmDay,
-  confirmChecksum,
-  confirmActor,
-  allowPendingArchive:Boolean(allowPendingArchive),
+  mode:briefMode,
+  confirmSend:effectiveConfirmSend,
+  confirmDay:effectiveConfirmDay,
+  confirmChecksum:effectiveConfirmChecksum,
+  confirmActor:effectiveConfirmActor,
+  allowPendingArchive:effectiveAllowPendingArchive,
   currentBeijingDay:todayBj,
   botWebhookUrl,
   botSecret,
@@ -283,6 +359,8 @@ function parseCliArgs(argv){
   allowPendingArchive:false,
   dryRun:false,
   archiveReceiptJson:'',
+  archiveRecordId:'',
+  archiveDocumentUrl:'',
   retryTableSourceId:'',
   fixtureDir:'',
   printCardJson:false
@@ -297,6 +375,8 @@ function parseCliArgs(argv){
   else if(a==='--allow-pending-archive')opts.allowPendingArchive=true;
   else if(a==='--dry-run')opts.dryRun=true;
   else if(a==='--archive-receipt-json')opts.archiveReceiptJson=argv[++i]||'';
+  else if(a==='--archive-record-id')opts.archiveRecordId=argv[++i]||'';
+  else if(a==='--archive-document-url')opts.archiveDocumentUrl=argv[++i]||'';
   else if(a==='--retry-table-source-id')opts.retryTableSourceId=argv[++i]||'';
   else if(a==='--fixture-dir')opts.fixtureDir=argv[++i]||'';
   else if(a==='--print-card-json')opts.printCardJson=true;
@@ -345,11 +425,13 @@ async function main(){
  const targetDay=(process.env.FJD_DOWNSTREAM_DAY||cli.day).trim()||null;
  const confirmDay=(process.env.FJD_CONFIRM_DAY||cli.confirmDay||targetDay||'').trim();
  const confirmChecksum=(process.env.FJD_CONFIRM_CHECKSUM||cli.confirmChecksum||'').trim();
- const confirmSend=cli.confirmSend||mode==='confirm-send';
+ const confirmSend=cli.confirmSend||mode==='confirm-send'||mode==='archive-and-send';
  const allowPendingArchive=cli.allowPendingArchive||process.env.FJD_ALLOW_PENDING_ARCHIVE==='true';
  const dryRun=cli.dryRun||mode==='replay'||mode==='replay-preview';
  const rawReceipt=(process.env.FJD_ARCHIVE_RECEIPT||cli.archiveReceiptJson||'').trim();
  const archiveReceiptInput=rawReceipt?JSON.parse(rawReceipt):null;
+ const archiveRecordId=(process.env.FJD_ARCHIVE_RECORD_ID||cli.archiveRecordId||'').trim();
+ const archiveDocumentUrl=(process.env.FJD_ARCHIVE_DOCUMENT_URL||cli.archiveDocumentUrl||'').trim();
  const retryTableSourceId=(process.env.FJD_RETRY_TABLE_SOURCE_ID||cli.retryTableSourceId||'').trim();
 
  const store=token&&!dryRun?createGithubStore({repository,branch,token}):null;
@@ -367,7 +449,7 @@ async function main(){
  }
 
  const tableEntryPaused=process.env.FJD_TABLE_ENTRY_PAUSED==='true';
- const leadEnricher=!dryRun&&!tableEntryPaused
+ const leadEnricher=!dryRun&&!tableEntryPaused&&mode!=='archive-and-send'
   ?createLiveLeadEnricher({repository,token})
   :null;
 
@@ -380,6 +462,8 @@ async function main(){
   archiveAdapter,
   indexPublisher,
   archiveReceiptInput,
+  archiveRecordId,
+  archiveDocumentUrl,
   tableWebhookUrl:dryRun?'':(process.env.FEISHU_HISTORY_WEBHOOK||''),
   tableEntryPaused,
   retryTableSourceId:dryRun?'':retryTableSourceId,
@@ -400,6 +484,9 @@ async function main(){
   output.briefPreview={text:output.briefPreview.text};
  }
  console.log(JSON.stringify(output,null,2));
+ if(result.action==='blocked'){
+  process.exitCode=1;
+ }
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){

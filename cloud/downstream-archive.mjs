@@ -16,9 +16,88 @@ export const ARCHIVE_SOURCE_TABLE=SOURCE_TABLE;
 export const ARCHIVE_MAP_PATH=MAP_PATH;
 
 const DOCX_URL_RE=/^https:\/\/fjdynamics\.feishu\.cn\/docx\/[A-Za-z0-9]+$/;
+const RECORD_ID_RE=/^rec[A-Za-z0-9]+$/;
+const DAY_RE=/^\d{4}-\d{2}-\d{2}$/;
+const ANY_HTTP_URL_RE=/https?:\/\/[^\s"'<>)\]]+/gi;
+const FEISHU_DOCX_EXTRACT_RE=/^https:\/\/fjdynamics\.feishu\.cn\/docx\/([A-Za-z0-9]+)(?:\/)?(?:[?#].*)?$/;
 
 export function isValidFeishuDocxUrl(value){
  return typeof value==='string'&&DOCX_URL_RE.test(value);
+}
+
+// Strictly canonicalize a Feishu docx URL emitted by Bitable Automation nodes
+// (plain URL, URL with ?from=... query/hash, markdown link, or hyperlink JSON).
+// Fails closed on foreign hosts, non-docx paths, or multiple distinct doc tokens.
+export function normalizeFeishuDocxUrl(raw){
+ if(raw===null||raw===undefined)return null;
+ let candidate=raw;
+ if(typeof candidate==='string'){
+  const trimmed=candidate.trim();
+  if(!trimmed)return null;
+  if(trimmed.startsWith('{')||trimmed.startsWith('[')){
+   try{candidate=JSON.parse(trimmed);}catch{candidate=trimmed;}
+  }else{
+   candidate=trimmed;
+  }
+ }
+ if(Array.isArray(candidate)){
+  if(candidate.length!==1)return null;
+  candidate=candidate[0];
+ }
+ if(candidate&&typeof candidate==='object'){
+  candidate=candidate.link??candidate.url??candidate.document_url??'';
+ }
+ if(typeof candidate!=='string')return null;
+ const urls=candidate.match(ANY_HTTP_URL_RE)||[];
+ if(!urls.length)return null;
+ const tokens=new Set();
+ for(const rawUrl of urls){
+  const m=rawUrl.match(FEISHU_DOCX_EXTRACT_RE);
+  if(!m)return null;
+  tokens.add(m[1]);
+ }
+ if(tokens.size!==1)return null;
+ const canonical=`https://fjdynamics.feishu.cn/docx/${[...tokens][0]}`;
+ return isValidFeishuDocxUrl(canonical)?canonical:null;
+}
+
+export function buildArchiveReceiptFromInputs({
+ rawReceiptJson='',
+ archiveReceiptInput=null,
+ reportDay='',
+ archiveRecordId='',
+ archiveDocumentUrl=''
+}={}){
+ if(archiveReceiptInput&&typeof archiveReceiptInput==='object')return archiveReceiptInput;
+ const raw=typeof rawReceiptJson==='string'?rawReceiptJson.trim():'';
+ if(raw){
+  try{
+   return JSON.parse(raw);
+  }catch{
+   throw Error('archive-receipt-invalid-json');
+  }
+ }
+ const recId=typeof archiveRecordId==='string'?archiveRecordId.trim():'';
+ const hasDoc=
+  archiveDocumentUrl!==null&&
+  archiveDocumentUrl!==undefined&&
+  (typeof archiveDocumentUrl==='string'?archiveDocumentUrl.trim().length>0:true);
+ if(!recId&&!hasDoc)return null;
+ const day=typeof reportDay==='string'?reportDay.trim():'';
+ if(!DAY_RE.test(day))throw Error('archive-callback-invalid-report-day');
+ if(!RECORD_ID_RE.test(recId))throw Error('archive-callback-invalid-record-id');
+ const docUrl=normalizeFeishuDocxUrl(archiveDocumentUrl);
+ if(!docUrl)throw Error('archive-callback-invalid-document-url');
+ return {
+  source_table_id:ARCHIVE_SOURCE_TABLE,
+  source_record_id:recId,
+  report_day:day,
+  record:{
+   report_day:day,
+   document_url:docUrl,
+   archive_status:'archived'
+  }
+ };
 }
 
 export function findIndexEntryForDay(archiveMapRows,reportDay){
@@ -273,7 +352,8 @@ export async function runArchiveStage({
  }
 
  // 2. In-flight creating or uncertain -> halt without creating a duplicate doc!
- if(['creating','uncertain'].includes(stage.status)){
+ // Only allow reconciliation when an explicit verified receipt is provided (index-only, createdDoc=false).
+ if(['creating','uncertain'].includes(stage.status)&&!archiveReceiptInput){
   return {
    stage:'archive',
    status:stage.status,
@@ -379,7 +459,7 @@ export async function runArchiveStage({
     documentUrl:stage.documentUrl,
     indexChanged:merged.changed,
     indexPublishStatus:publishResult.status,
-    updatedMapRows:!dryRun&&merged.changed?merged.rows:null,
+    updatedMapRows:!dryRun&&Array.isArray(merged.rows)?merged.rows:null,
     readbackVerified:stage.readbackVerified
    };
   }catch(error){

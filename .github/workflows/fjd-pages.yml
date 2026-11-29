@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: 校验下游触发是否确有新截图需同步 Pages
+      - name: 校验下游触发是否确有新截图或日报映射需同步 Pages
         id: sync_gate
         if: github.event_name == 'workflow_run' && github.event.workflow_run.name == '丰疆下游交付（入表→归档→简报）'
         env:
@@ -37,17 +37,24 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import {appendFileSync} from 'node:fs';
+          import {readFile} from 'node:fs/promises';
           import {listLeadScreenshotAssets} from './cloud/lead-screenshot.mjs';
           const out=v=>appendFileSync(process.env.GITHUB_OUTPUT,`skip=${v}\n`);
           try{
            const releaseItems=await listLeadScreenshotAssets({repository:process.env.GITHUB_REPOSITORY,token:process.env.GITHUB_TOKEN});
            const releaseNames=releaseItems.map(i=>i.assetName).sort();
-           const liveRes=await fetch('https://wang10086-creator.github.io/fjd-brand-watch-/lead-screenshots/index.json?t='+Date.now(),{redirect:'error',signal:AbortSignal.timeout(15000)});
-           if(!liveRes.ok){out('false');process.exit(0);}
-           const liveDoc=await liveRes.json();
+           const [liveShotRes,liveArchiveRes,expectedArchives]=await Promise.all([
+            fetch('https://wang10086-creator.github.io/fjd-brand-watch-/lead-screenshots/index.json?t='+Date.now(),{redirect:'error',signal:AbortSignal.timeout(15000)}),
+            fetch('https://wang10086-creator.github.io/fjd-brand-watch-/assets/feishu-daily-archives.json?t='+Date.now(),{redirect:'error',signal:AbortSignal.timeout(15000)}),
+            readFile('assets/feishu-daily-archives.json')
+           ]);
+           if(!liveShotRes.ok||!liveArchiveRes.ok){out('false');process.exit(0);}
+           const liveDoc=await liveShotRes.json();
            const liveNames=(Array.isArray(liveDoc?.items)?liveDoc.items:[]).map(i=>i?.assetName).filter(Boolean).sort();
-           const unchanged=JSON.stringify(releaseNames)===JSON.stringify(liveNames);
-           console.log(JSON.stringify({releaseCount:releaseNames.length,liveCount:liveNames.length,skip:unchanged}));
+           const shotsUnchanged=JSON.stringify(releaseNames)===JSON.stringify(liveNames);
+           const archivesUnchanged=Buffer.from(await liveArchiveRes.arrayBuffer()).equals(expectedArchives);
+           const unchanged=shotsUnchanged&&archivesUnchanged;
+           console.log(JSON.stringify({releaseCount:releaseNames.length,liveCount:liveNames.length,shotsUnchanged,archivesUnchanged,skip:unchanged}));
            out(unchanged?'true':'false');
           }catch(err){
            console.log(JSON.stringify({syncGateFallback:'deploy',reason:err?.message||'check-failed'}));
