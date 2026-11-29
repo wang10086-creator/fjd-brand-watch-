@@ -23,8 +23,10 @@ import {
 } from '../cloud/downstream-table.mjs';
 import {
  ARCHIVE_SOURCE_TABLE,
+ buildArchiveReceiptFromInputs,
  createUnconfiguredArchiveAdapter,
  createWebhookArchiveAdapter,
+ normalizeFeishuDocxUrl,
  validateArchiveWebhookUrl,
  verifyArchiveReadback
 } from '../cloud/downstream-archive.mjs';
@@ -1496,6 +1498,287 @@ test('13. Stage 1 enrichment in runDownstreamPipeline: sends upgraded country_re
  assert.equal(posted2[0].snapshot_url,'');
  assert.match(posted2[0].remarks,/2026-11-30 日报新发现/);
  assert.match(posted2[0].remarks,/销售、报价或转卖信息/);
+});
+
+test('14. Scheme A Feishu archive callback (archive-and-send): canonical URL extraction, fail-closed pre-gates, Stage 1 skip, verified index + once-only signed brief send, and uncertain reconciliation',async()=>{
+ // 14a. normalizeFeishuDocxUrl canonicalizes Feishu variable formats and rejects foreign/non-docx/ambiguous strings
+ assert.equal(normalizeFeishuDocxUrl('https://fjdynamics.feishu.cn/docx/Tu55dWALAoBisAx4ykVcj0RXn4f'),'https://fjdynamics.feishu.cn/docx/Tu55dWALAoBisAx4ykVcj0RXn4f');
+ assert.equal(normalizeFeishuDocxUrl('https://fjdynamics.feishu.cn/docx/Tu55dWALAoBisAx4ykVcj0RXn4f/?from=from_copylink#top'),'https://fjdynamics.feishu.cn/docx/Tu55dWALAoBisAx4ykVcj0RXn4f');
+ assert.equal(normalizeFeishuDocxUrl('{"link":"https://fjdynamics.feishu.cn/docx/Abc123XYZ?from=base","text":"2026-11-30"}'),'https://fjdynamics.feishu.cn/docx/Abc123XYZ');
+ assert.equal(normalizeFeishuDocxUrl('[2026-11-30日报](https://fjdynamics.feishu.cn/docx/Abc123XYZ)'),'https://fjdynamics.feishu.cn/docx/Abc123XYZ');
+ assert.equal(normalizeFeishuDocxUrl('https://evil.example/docx/Abc123XYZ'),null);
+ assert.equal(normalizeFeishuDocxUrl('https://evil.example/x https://fjdynamics.feishu.cn/docx/Abc123XYZ'),null);
+ assert.equal(normalizeFeishuDocxUrl('https://fjdynamics.feishu.cn/base/X9rmbnf25aBv7isYJvYcA9UfnIe'),null);
+ assert.equal(normalizeFeishuDocxUrl('https://fjdynamics.feishu.cn/docx/DocOne https://fjdynamics.feishu.cn/docx/DocTwo'),null);
+ assert.equal(normalizeFeishuDocxUrl(''),null);
+
+ // 14b. buildArchiveReceiptFromInputs constructs canonical receipt or fails closed
+ const built=buildArchiveReceiptFromInputs({
+  reportDay:'2026-11-30',
+  archiveRecordId:' recAuto20261130 ',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130?from=from_copylink'
+ });
+ assert.deepEqual(built,{
+  source_table_id:ARCHIVE_SOURCE_TABLE,
+  source_record_id:'recAuto20261130',
+  report_day:'2026-11-30',
+  record:{
+   report_day:'2026-11-30',
+   document_url:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130',
+   archive_status:'archived'
+  }
+ });
+ assert.throws(()=>buildArchiveReceiptFromInputs({reportDay:'2026-11-30',archiveRecordId:'bad-id',archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130'}),/archive-callback-invalid-record-id/);
+ assert.throws(()=>buildArchiveReceiptFromInputs({reportDay:'2026-11-30',archiveRecordId:'recValid1',archiveDocumentUrl:'https://evil.example/docx/AutoDoc20261130'}),/archive-callback-invalid-document-url/);
+
+ // 14c. Full preview -> blocked invalid callbacks -> valid archive-and-send -> duplicate retry
+ const day='2026-11-30';
+ const checksum='9'.repeat(64);
+ const leadUrl='https://agroline.example/sale/fjd-at2-auto-20261130';
+ const fixture=makeSealedFixture({
+  day,
+  formalChecksum:checksum,
+  leads:[
+   {
+    title:'FJDynamics AT2 Auto Steer',
+    platform:'agroline',
+    kind:'new',
+    reviewStage:'待初核',
+    change:'本期新发现；不据此认定页面刚发布。',
+    priority:'高',
+    reason:'页面指向目标品牌商品，并存在销售、报价或转卖信息。',
+    url:leadUrl
+   }
+  ]
+ });
+ const ledger=makeLedgerMap(day,leadUrl);
+ const store=createMemoryStore();
+ const archiveHookUrl='https://fjdynamics.feishu.cn/base/workflow/webhook/event/arcAuto20261130';
+ let archiveWebhookPosts=0;
+ const archiveAdapter=createWebhookArchiveAdapter({
+  webhookUrl:archiveHookUrl,
+  fetcher:async()=>{archiveWebhookPosts++;return new Response(JSON.stringify({code:0}),{status:200});}
+ });
+ let tablePosts=0;
+ let botPosts=0;
+ let lastBotBody=null;
+ let enricherCalls=0;
+ let indexPublishCount=0;
+ const liveMap=[];
+ const indexPublisher=async receipt=>{
+  indexPublishCount++;
+  liveMap.push({...receipt.record});
+  return {status:'committed',report_day:receipt.report_day,commit:'e'.repeat(40)};
+ };
+
+ // Step 1: Scheduled preview writes Stage 1 + fires Stage 2 archive webhook, never sends brief
+ const p1=await runDownstreamPipeline({
+  mode:'preview',
+  targetDay:day,
+  currentBeijingDay:day,
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  tableWebhookUrl:TEST_HISTORY_WEBHOOK,
+  ledgerRowsByKey:ledger,
+  allocateHistoryId:()=>'20261130-001',
+  leadEnricher:async()=>{enricherCalls++;return null;},
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async(url,opts)=>{
+   if(url===TEST_HISTORY_WEBHOOK){tablePosts++;return new Response(JSON.stringify({code:0}),{status:200});}
+   if(url===TEST_BOT_WEBHOOK){botPosts++;lastBotBody=JSON.parse(opts.body);return new Response(JSON.stringify({code:0,data:{message_id:'om_auto_1'}}),{status:200});}
+   throw Error('unexpected-url:'+url);
+  }
+ });
+ assert.equal(p1.stages.tableEntry.status,'accepted-unverified');
+ assert.equal(p1.stages.archive.status,'accepted-unverified');
+ assert.equal(p1.stages.brief.status,'awaiting-confirmation');
+ assert.equal(tablePosts,1);
+ assert.equal(archiveWebhookPosts,1);
+ assert.equal(botPosts,0);
+ assert.equal(indexPublishCount,0);
+
+ // Step 2: Bad callbacks (wrong checksum / historical day / invalid URL / missing receipt) MUST block with ZERO writes or sends
+ const badChecksum=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:day,
+  confirmDay:day,
+  confirmChecksum:'0'.repeat(64),
+  archiveRecordId:'recAuto20261130',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130',
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async()=>{throw Error('must-not-call-network-on-bad-checksum');}
+ });
+ assert.equal(badChecksum.action,'blocked');
+ assert.equal(badChecksum.reason,'confirm-checksum-mismatch');
+
+ const badHist=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:'2026-12-01',
+  confirmDay:day,
+  confirmChecksum:checksum,
+  archiveRecordId:'recAuto20261130',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130',
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async()=>{throw Error('must-not-call-network-on-historical-day');}
+ });
+ assert.equal(badHist.action,'blocked');
+ assert.equal(badHist.reason,'historical-brief-backfill-forbidden');
+
+ const badUrl=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:day,
+  confirmDay:day,
+  confirmChecksum:checksum,
+  archiveRecordId:'recAuto20261130',
+  archiveDocumentUrl:'https://evil.example/docx/AutoDoc20261130',
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async()=>{throw Error('must-not-call-network-on-bad-url');}
+ });
+ assert.equal(badUrl.action,'blocked');
+ assert.equal(badUrl.reason,'archive-callback-invalid-document-url');
+ assert.equal(indexPublishCount,0);
+ assert.equal(botPosts,0);
+
+ // Step 3: Valid Feishu callback backfills index + sends signed brief with canonical verified doc URL, skipping Stage 1 cleanly
+ const sent=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:day,
+  confirmDay:day,
+  confirmChecksum:checksum,
+  archiveRecordId:'recAuto20261130',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130?from=from_copylink',
+  allowPendingArchive:true,
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  tableWebhookUrl:TEST_HISTORY_WEBHOOK,
+  leadEnricher:async()=>{enricherCalls++;throw Error('must-not-run-stage1-enricher-in-archive-and-send');},
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async(url,opts)=>{
+   if(url===TEST_BOT_WEBHOOK){botPosts++;lastBotBody=JSON.parse(opts.body);return new Response(JSON.stringify({code:0,data:{message_id:'om_auto_1'}}),{status:200});}
+   throw Error('unexpected-url:'+url);
+  }
+ });
+ assert.equal(sent.action,'completed-sent');
+ assert.equal(sent.stageDetails.tableEntry.skipped,true);
+ assert.equal(sent.stages.tableEntry.status,'accepted-unverified','Stage 1 state must remain preserved');
+ assert.equal(sent.stages.archive.status,'verified');
+ assert.equal(sent.stages.archive.documentUrl,'https://fjdynamics.feishu.cn/docx/AutoDoc20261130');
+ assert.equal(sent.stages.brief.status,'sent');
+ assert.equal(sent.stageDetails.brief.archiveUrlIncluded,'https://fjdynamics.feishu.cn/docx/AutoDoc20261130');
+ assert.equal(indexPublishCount,1);
+ assert.equal(botPosts,1);
+ assert.equal(enricherCalls,1,'Stage 1 enricher must NOT run during archive-and-send');
+ assert.ok(lastBotBody.sign&&lastBotBody.timestamp,'Bot message must be signed when secret configured');
+ assert.ok(JSON.stringify(lastBotBody).includes('https://fjdynamics.feishu.cn/docx/AutoDoc20261130'));
+
+ // Step 4: Duplicate Feishu HTTP retry MUST NOT re-publish or double-send
+ const retry=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:day,
+  confirmDay:day,
+  confirmChecksum:checksum,
+  archiveRecordId:'recAuto20261130',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/AutoDoc20261130?from=from_copylink',
+  sourceReader:fixture.reader,
+  stateStore:store,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...liveMap],
+  archiveAdapter,
+  indexPublisher,
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async()=>{botPosts++;throw Error('must-not-double-send-on-callback-retry');}
+ });
+ assert.equal(retry.stages.archive.status,'verified');
+ assert.equal(retry.stages.brief.status,'sent');
+ assert.equal(retry.stageDetails.brief.skipped,true);
+ assert.equal(indexPublishCount,1);
+ assert.equal(botPosts,1);
+
+ // Step 5: Uncertain archive webhook timeout during preview reconciles cleanly on valid callback (0 duplicate archive POSTs, 1 brief send)
+ const storeUnc=createMemoryStore();
+ let uncArchivePosts=0;
+ let uncBotPosts=0;
+ let uncIndexPubs=0;
+ const uncMap=[];
+ const uncArchiveAdapter=createWebhookArchiveAdapter({
+  webhookUrl:archiveHookUrl,
+  fetcher:async()=>{uncArchivePosts++;return new Response('gateway timeout',{status:504});}
+ });
+ const uPreview=await runDownstreamPipeline({
+  mode:'preview',
+  targetDay:day,
+  currentBeijingDay:day,
+  sourceReader:fixture.reader,
+  stateStore:storeUnc,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...uncMap],
+  archiveAdapter:uncArchiveAdapter,
+  tableEntryPaused:true
+ });
+ assert.equal(uPreview.stages.archive.status,'uncertain');
+ assert.equal(uncArchivePosts,1);
+
+ const uCallback=await runDownstreamPipeline({
+  mode:'archive-and-send',
+  targetDay:day,
+  currentBeijingDay:day,
+  confirmDay:day,
+  confirmChecksum:checksum,
+  archiveRecordId:'recUncRecovered1',
+  archiveDocumentUrl:'https://fjdynamics.feishu.cn/docx/UncRecoveredDoc1',
+  sourceReader:fixture.reader,
+  stateStore:storeUnc,
+  password:TEST_PASSWORD,
+  archiveMapRows:[...uncMap],
+  archiveAdapter:uncArchiveAdapter,
+  indexPublisher:async receipt=>{uncIndexPubs++;uncMap.push({...receipt.record});return {status:'committed',report_day:receipt.report_day,commit:'d'.repeat(40)};},
+  botWebhookUrl:TEST_BOT_WEBHOOK,
+  botSecret:TEST_BOT_SECRET,
+  fetcher:async()=>{uncBotPosts++;return new Response(JSON.stringify({code:0,data:{message_id:'om_unc_1'}}),{status:200});}
+ });
+ assert.equal(uncArchivePosts,1,'Callback reconciliation must NOT duplicate-POST archive webhook');
+ assert.equal(uncIndexPubs,1);
+ assert.equal(uncBotPosts,1);
+ assert.equal(uCallback.stages.archive.status,'verified');
+ assert.equal(uCallback.stages.brief.status,'sent');
+ assert.equal(uCallback.stageDetails.brief.archiveUrlIncluded,'https://fjdynamics.feishu.cn/docx/UncRecoveredDoc1');
 });
 
 
