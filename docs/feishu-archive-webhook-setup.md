@@ -78,3 +78,30 @@
 - 飞书 Webhook 返回 `HTTP 200 / code=0` 仅在加密状态中记为 `accepted-unverified`，**不会标为已归档，也不会在下一次运行中重复触发新建**。
 - `mode=archive-and-send` 跳过 Stage 1（不影响定时 `preview` 槽位继续处理剩余新线索与截图），强制关闭 `allowPendingArchive`，仅在当日封版校验与 `assets/feishu-daily-archives.json` 归档索引均核验通过后才发送群简报，且严禁回补历史日期发群。
 - 只有当 `assets/feishu-daily-archives.json` 已落地对应 `report_day` 的唯一合法飞书文档链接（或经过同步正文回读校验通过）后，阶段 2 才升级为 `verified`，阶段 3 群简报随之渲染可点击的「查阅当日日报」按钮。
+
+## 5. 告别 GitHub Cron 延迟：上游完成自动联动 + 飞书每日 09:32 准点触发
+
+- **仓库侧自动联动（已上线）**：`.github/workflows/fjd-downstream-delivery.yml` 已接入 `workflow_run: [丰疆云端监控]`（带零写入 `seal_gate` 预检，未封版时约 6 秒退出，一旦当日封版即秒级拉起 Stage 1 最多 5 条线索入表+截图与 Stage 2 触发飞书归档）。
+- **飞书侧每日 09:32 免费准点触发（消除 GitHub 免费定时器 3～7 小时积压）**：
+  - 在飞书多维表格新增一条自动化流程（如 `丰疆日报 09:32 准点封版触发`）：
+    1. **触发条件**：定时触发 → 每天 **09:32**（北京时间 UTC+8）
+    2. **执行操作**：发送 HTTP 请求
+       - 方法：`POST`
+       - URL：`https://api.github.com/repos/wang10086-creator/fjd-brand-watch-/actions/workflows/fjd-cloud.yml/dispatches`
+       - 请求头（直接复用上述同一枚 `Actions: Read and write` Fine-grained PAT）：
+         - `Authorization`: `Bearer <你的最小权限 Fine-grained PAT>`
+         - `Accept`: `application/vnd.github+json`
+         - `X-GitHub-Api-Version`: `2022-11-28`
+         - `User-Agent`: `fjd-feishu-schedule-trigger`
+         - `Content-Type`: `application/json`
+       - 请求体（JSON）：
+         ```json
+         {
+           "ref": "main",
+           "inputs": {
+             "operation": "auto"
+           }
+         }
+         ```
+  - 每天 09:32 飞书准点触发 `workflow_dispatch`（秒级启动）→ `fjd-cloud.yml` 封版 → `workflow_run` 秒级拉起下游入表+归档 → 飞书建完文档回调 `archive-and-send` 自动补索引并发群简报。
+
