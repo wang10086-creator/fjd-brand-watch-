@@ -1,8 +1,14 @@
 name: 丰疆下游交付（入表→归档→简报）
 on:
-  # 下游唯一交付日程（北京时间 10:00 = UTC 02:00，外加避峰补偿点 10:13/10:37/10:53 及午间兜底 11:23/12:23/14:23）；
-  # 定时触发恒定仅执行 mode=preview（入表+归档+生成预览，绝不绕过归档自动发群）；
+  # 下游交付触发源：
+  # 1. 上游「丰疆云端监控」完成自动联动（workflow_run + 零写入封版预检，未封版秒退，封版后立即入表+归档）；
+  # 2. 定时兜底（北京时间 10:00 = UTC 02:00，外加避峰补偿点 10:13/10:37/10:53 及午间兜底 11:23/12:23/14:23）；
+  # 上游联动与定时触发恒定仅执行 mode=preview（绝不绕过归档自动发群）；
   # 群简报仅在手动 confirm-send 或飞书归档完成回调 archive-and-send（校验当日封版 checksum + 正式文档链接）时发送。
+  workflow_run:
+    workflows: [丰疆云端监控]
+    types: [completed]
+    branches: [main]
   schedule:
     - cron: '0 2 * * *'
     - cron: '13,37,53 2 * * *'
@@ -50,24 +56,48 @@ concurrency:
   cancel-in-progress: false
 jobs:
   downstream:
-    if: github.ref == 'refs/heads/main' || inputs.mode == 'replay-preview'
+    if: (github.ref == 'refs/heads/main' || inputs.mode == 'replay-preview') && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: 校验上游完成触发是否已封版当日日报（零写入预检）
+        id: seal_gate
+        if: github.event_name == 'workflow_run'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'JS'
+          import {appendFileSync,readFileSync} from 'node:fs';
+          import {createGithubContentsSourceReader} from './cloud/downstream-source.mjs';
+          import {evaluateDownstreamWorkflowRunGate} from './cloud/downstream-pipeline.mjs';
+          const cfg=JSON.parse(readFileSync('./cloud/config.json','utf8'));
+          const reader=createGithubContentsSourceReader({
+           repository:process.env.GITHUB_REPOSITORY||cfg.repository,
+           branch:cfg.branch||'data-cloud',
+           token:process.env.GITHUB_TOKEN||''
+          });
+          const decision=await evaluateDownstreamWorkflowRunGate({reader});
+          console.log(JSON.stringify(decision));
+          appendFileSync(process.env.GITHUB_OUTPUT,`skip=${decision.skip?'true':'false'}\n`);
+          JS
       - uses: actions/setup-python@v5
+        if: steps.seal_gate.outputs.skip != 'true'
         with:
           python-version: '3.12'
       - name: 准备网页截图中文显示字体（仅 preview 且缺失中文字体时）
-        if: inputs.mode == '' || inputs.mode == 'preview'
+        if: steps.seal_gate.outputs.skip != 'true' && (inputs.mode == '' || inputs.mode == 'preview')
         run: |
           if ! fc-list :lang=zh | grep -q .; then
             sudo apt-get update -qq && sudo apt-get install -y -qq fonts-wqy-microhei
           fi
       - name: 运行统一断点续跑下游流程（入表 → 归档 → 群简报预览/确认发送）
+        if: steps.seal_gate.outputs.skip != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MONITOR_CLOUD_PASSWORD: ${{ secrets.MONITOR_CLOUD_PASSWORD }}
@@ -75,6 +105,7 @@ jobs:
           # 飞书历史表新入表流程 wkfCCuWm1JPV2qBa（丰疆历史线索自动入表）已启用且 Secret 已更新；
           # 如需紧急暂停 Stage 1 投递，可改为 'true' 使新线索安全保持 pending。
           FJD_TABLE_ENTRY_PAUSED: 'false'
+          FJD_MAX_LIVE_TABLE_WRITES: '5'
           FJD_RETRY_TABLE_SOURCE_ID: ${{ inputs.retry_table_source_id }}
           FEISHU_ARCHIVE_WEBHOOK: ${{ secrets.FEISHU_ARCHIVE_WEBHOOK }}
           FEISHU_BOT_WEBHOOK: ${{ secrets.FEISHU_BOT_WEBHOOK }}

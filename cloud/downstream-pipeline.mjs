@@ -413,6 +413,33 @@ async function createGithubArchiveIndexPublisher({repository,token}){
  return receipt=>publishArchiveReceipt({github,owner,repo,receipt});
 }
 
+export function parseMaxLiveTableWrites(raw,fallback=1){
+ const parsed=Number.parseInt(String(raw??'').trim(),10);
+ if(!Number.isFinite(parsed)||parsed<1)return fallback;
+ return Math.min(parsed,10);
+}
+
+// Fast zero-write gate for workflow_run triggers from fjd-cloud.yml:
+// skips overnight scan runs before today's formal report is sealed; fail-open on read errors.
+export async function evaluateDownstreamWorkflowRunGate({
+ reader,
+ currentBeijingDay=null,
+ now=()=>Date.now()
+}={}){
+ const todayBj=currentBeijingDay||beijingToday(now());
+ try{
+  const index=await reader.readIndex();
+  const reports=Array.isArray(index?.reports)?index.reports:[];
+  const sealedToday=reports.some(r=>r&&r.report_day===todayBj&&r.status==='complete'&&r.complete===true);
+  if(sealedToday){
+   return {skip:false,reason:'today-sealed-ready',day:todayBj};
+  }
+  return {skip:true,reason:'today-not-sealed-yet',day:todayBj};
+ }catch(err){
+  return {skip:false,reason:err?.message||'seal-gate-read-error-fail-open',day:todayBj};
+ }
+}
+
 async function main(){
  const cli=parseCliArgs(process.argv.slice(2));
  const config=JSON.parse(await readFile(resolve(REPO_ROOT,'cloud/config.json'),'utf8'));
@@ -433,6 +460,7 @@ async function main(){
  const archiveRecordId=(process.env.FJD_ARCHIVE_RECORD_ID||cli.archiveRecordId||'').trim();
  const archiveDocumentUrl=(process.env.FJD_ARCHIVE_DOCUMENT_URL||cli.archiveDocumentUrl||'').trim();
  const retryTableSourceId=(process.env.FJD_RETRY_TABLE_SOURCE_ID||cli.retryTableSourceId||'').trim();
+ const maxLiveTableWrites=parseMaxLiveTableWrites(process.env.FJD_MAX_LIVE_TABLE_WRITES,1);
 
  const store=token&&!dryRun?createGithubStore({repository,branch,token}):null;
  const sourceReader=cli.fixtureDir
@@ -468,6 +496,7 @@ async function main(){
   tableEntryPaused,
   retryTableSourceId:dryRun?'':retryTableSourceId,
   leadEnricher,
+  maxLiveTableWrites,
   botWebhookUrl:dryRun?'':(process.env.FEISHU_BOT_WEBHOOK||''),
   botSecret:dryRun?'':(process.env.FEISHU_BOT_SECRET||''),
   confirmSend,

@@ -30,7 +30,11 @@ import {
  validateArchiveWebhookUrl,
  verifyArchiveReadback
 } from '../cloud/downstream-archive.mjs';
-import {runDownstreamPipeline} from '../cloud/downstream-pipeline.mjs';
+import {
+ evaluateDownstreamWorkflowRunGate,
+ parseMaxLiveTableWrites,
+ runDownstreamPipeline
+} from '../cloud/downstream-pipeline.mjs';
 import {reconcileLeadsAgainstExport} from '../cloud/reconcile-feishu-leads.mjs';
 import {dueActions,isSkippedReportDay} from '../cloud/automation.mjs';
 import {REPORT_POLICY} from '../report-cycle.js';
@@ -1779,6 +1783,65 @@ test('14. Scheme A Feishu archive callback (archive-and-send): canonical URL ext
  assert.equal(uCallback.stages.archive.status,'verified');
  assert.equal(uCallback.stages.brief.status,'sent');
  assert.equal(uCallback.stageDetails.brief.archiveUrlIncluded,'https://fjdynamics.feishu.cn/docx/UncRecoveredDoc1');
+});
+
+test('15. Upstream-to-downstream workflow_run chaining: seal_gate skips pre-seal night runs, passes once today is sealed, fails open on error, and clamps FJD_MAX_LIVE_TABLE_WRITES',async()=>{
+ // 15a. parseMaxLiveTableWrites bounds
+ assert.equal(parseMaxLiveTableWrites('',1),1);
+ assert.equal(parseMaxLiveTableWrites(undefined,1),1);
+ assert.equal(parseMaxLiveTableWrites('0',1),1);
+ assert.equal(parseMaxLiveTableWrites('-3',1),1);
+ assert.equal(parseMaxLiveTableWrites('5',1),5);
+ assert.equal(parseMaxLiveTableWrites('99',1),10);
+
+ // 15b. Night scan run before today is sealed -> skip=true
+ const preSealReader=createMemorySourceReader({
+  'daily-text/index.json':{
+   format:'fjd-daily-text-index',
+   version:1,
+   reports:[{report_day:'2026-11-29',formalChecksum:'a'.repeat(64),status:'complete',complete:true}]
+  }
+ });
+ const skipRes=await evaluateDownstreamWorkflowRunGate({reader:preSealReader,currentBeijingDay:'2026-11-30'});
+ assert.equal(skipRes.skip,true);
+ assert.equal(skipRes.reason,'today-not-sealed-yet');
+
+ // 15c. Incomplete today entry -> still skip=true
+ const incompleteReader=createMemorySourceReader({
+  'daily-text/index.json':{
+   format:'fjd-daily-text-index',
+   version:1,
+   reports:[{report_day:'2026-11-30',formalChecksum:'b'.repeat(64),status:'incomplete',complete:false}]
+  }
+ });
+ const skipInc=await evaluateDownstreamWorkflowRunGate({reader:incompleteReader,currentBeijingDay:'2026-11-30'});
+ assert.equal(skipInc.skip,true);
+
+ // 15d. Sealed complete today entry -> skip=false (proceed immediately!)
+ const sealedReader=createMemorySourceReader({
+  'daily-text/index.json':{
+   format:'fjd-daily-text-index',
+   version:1,
+   reports:[{report_day:'2026-11-30',formalChecksum:'b'.repeat(64),status:'complete',complete:true}]
+  }
+ });
+ const readyRes=await evaluateDownstreamWorkflowRunGate({reader:sealedReader,currentBeijingDay:'2026-11-30'});
+ assert.equal(readyRes.skip,false);
+ assert.equal(readyRes.reason,'today-sealed-ready');
+
+ // 15e. Network/read failure -> fail-open (skip=false) so sealed day is never suppressed
+ const brokenReader={async readIndex(){throw Error('simulated-github-502');}};
+ const failOpen=await evaluateDownstreamWorkflowRunGate({reader:brokenReader,currentBeijingDay:'2026-11-30'});
+ assert.equal(failOpen.skip,false);
+ assert.match(failOpen.reason,/simulated-github-502/);
+
+ // 15f. Workflow YAML wires workflow_run on 丰疆云端监控 with seal_gate and 5-lead batch cap while preserving preview-only safety
+ const yml=await readFile(new URL('../.github/workflows/fjd-downstream-delivery.yml',import.meta.url),'utf8');
+ assert.match(yml,/^\s+workflow_run:/m);
+ assert.match(yml,/workflows:\s*\[丰疆云端监控\]/);
+ assert.match(yml,/id:\s*seal_gate/);
+ assert.match(yml,/FJD_MAX_LIVE_TABLE_WRITES:\s*'5'/);
+ assert.match(yml,/FJD_DOWNSTREAM_MODE:\s*\$\{\{\s*inputs\.mode \|\| 'preview'\s*\}\}/);
 });
 
 
