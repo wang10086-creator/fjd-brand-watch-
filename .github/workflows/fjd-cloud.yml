@@ -91,7 +91,7 @@ jobs:
           FEISHU_BOT_WEBHOOK: ${{ secrets.FEISHU_BOT_WEBHOOK }}
           FEISHU_BOT_SECRET: ${{ secrets.FEISHU_BOT_SECRET }}
           FEISHU_HISTORY_WEBHOOK: ${{ secrets.FEISHU_HISTORY_WEBHOOK }}
-          FEISHU_BASE_REVIEW_WEBHOOK: ${{ secrets.FEISHU_BASE_REVIEW_WEBHOOK }}
+          # 已随飞书旧流程 wkfenA1XvWchZDDx（初核疑似侵权线索入表）删除下线，不再传入 FEISHU_BASE_REVIEW_WEBHOOK
           FEISHU_BASE_PREVIEW_MODE: ${{ vars.FEISHU_BASE_PREVIEW_MODE }}
           FEISHU_BASE_STATUS_WEBHOOK: ${{ secrets.FEISHU_BASE_STATUS_WEBHOOK }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}

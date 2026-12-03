@@ -1844,4 +1844,18 @@ test('15. Upstream-to-downstream workflow_run chaining: seal_gate skips pre-seal
  assert.match(yml,/FJD_DOWNSTREAM_MODE:\s*\$\{\{\s*inputs\.mode \|\| 'preview'\s*\}\}/);
 });
 
+test('16. Retired Feishu workflows cleanup: Stage 1 uses active wkfCCuWm1JPV2qBa and cloud workflows no longer wire deleted wkfenA1XvWchZDDx webhook',async()=>{
+ const {ACTIVE_HISTORY_WORKFLOW}=await import('../cloud/downstream-state.mjs');
+ const {TARGET_HISTORY_WORKFLOW}=await import('../cloud/downstream-table.mjs');
+ assert.equal(ACTIVE_HISTORY_WORKFLOW,'wkfCCuWm1JPV2qBa');
+ assert.equal(TARGET_HISTORY_WORKFLOW,'wkfCCuWm1JPV2qBa');
 
+ const st=createEmptyDownstreamState();
+ const v=ensureVersionState(st,{report_day:'2026-12-03',formalChecksum:'c'.repeat(64)});
+ assert.equal(v.tableEntry.workflowId,'wkfCCuWm1JPV2qBa');
+
+ const cloudYml=await readFile(new URL('../.github/workflows/fjd-cloud.yml',import.meta.url),'utf8');
+ const baseEvidenceYml=await readFile(new URL('../.github/workflows/fjd-base-evidence.yml',import.meta.url),'utf8');
+ assert.doesNotMatch(cloudYml,/^\s*FEISHU_BASE_REVIEW_WEBHOOK:/m);
+ assert.doesNotMatch(baseEvidenceYml,/^\s*FEISHU_BASE_REVIEW_WEBHOOK:/m);
+});

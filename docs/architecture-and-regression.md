@@ -2689,3 +2689,13 @@ Full-budget tail & lossless delta hardening: guarded the tail `checkpoint()` in 
   4. `cloud/market-page.py`: Hardened `catalog_url`, `listing_heading`, and `list_signal` against `/pic/`, `/kq/`, `/hprm/`, `/jiage/`, `/hotitem/`, `/cppf/`, `/list/product/`, `/clist/`, `/zhuanti/`, `/showroom/`, `/listings/`, `/filter/`, `/brands/`, `/impcat/`, `/pros/list/`.
 - **Verification boundary**: Offline regression suite (`scripts/listing-filter.test.mjs`, `scripts/model.test.mjs`, `scripts/china-review.test.mjs`, `scripts/search-recovery.test.mjs`, `scripts/cloud.test.mjs`, `scripts/market-discovery.test.mjs`, cloud Python tests) and remote CI (`verify.yml`) verified. Existing historic Feishu table rows, report events, review history, and checksums remain untouched; historic Feishu table cleanup awaits read-only table audit + explicit user review.
 
+### Follow-up: Retire references to 7 manually deleted legacy Feishu workflows (`2026-12-03`)
+- **Audit of the 7 deleted Feishu workflows (`2026-12-03`)**:
+  1. Five deleted workflows (`wkfVoxw87MQZgbZD`, `wkfidSZN7qb3ipwh`, `wkfRrrzzteIbSdVb`, `wkfb5u6Sj4PF96h7`, `wkfyNvbikWsxQJt0`) had zero references in the GitHub repository.
+  2. Deleted `wkfQwGPTGxlwgiUq` (`每日检索线索写入历史监控表`, replaced by active `wkfCCuWm1JPV2qBa`) was still emitted as `workflow_id` by `cloud/downstream-table.mjs` and initialized in `cloud/downstream-state.mjs`.
+  3. Deleted `wkfenA1XvWchZDDx` (`初核疑似侵权线索入表`) was still wired via `FEISHU_BASE_REVIEW_WEBHOOK: ${{ secrets.FEISHU_BASE_REVIEW_WEBHOOK }}` in `.github/workflows/fjd-cloud.yml` and disabled `.github/workflows/fjd-base-evidence.yml`.
+- **Minimal compatible changes**:
+  - Updated `cloud/downstream-state.mjs` (`ACTIVE_HISTORY_WORKFLOW = 'wkfCCuWm1JPV2qBa'`) and `cloud/downstream-table.mjs` (`TARGET_HISTORY_WORKFLOW = ACTIVE_HISTORY_WORKFLOW`) so live Stage 1 payloads and new encrypted downstream versions record the active workflow ID `wkfCCuWm1JPV2qBa`, while keeping existing encrypted `data-cloud` state 100% readable.
+  - Removed `FEISHU_BASE_REVIEW_WEBHOOK` env injection from `.github/workflows/fjd-cloud.yml` and `.github/workflows/fjd-base-evidence.yml` so cloud runs never attempt to POST to the deleted `wkfenA1XvWchZDDx` webhook, while keeping encrypted review history and existing legacy unit test fixtures (`gateway/*`, `scripts/history-*.test.mjs`, `scripts/base-*.test.mjs`) intact.
+- **Verification boundary**: Verified by `scripts/downstream-pipeline.test.mjs` (Test 16), `scripts/base-review.test.mjs`, `scripts/history-only.test.mjs`, `scripts/schedule-preflight.test.mjs`, and remote CI (`verify.yml`). Obsolete GitHub Repository Secret `FEISHU_BASE_REVIEW_WEBHOOK` can be deleted by the user in GitHub Settings -> Secrets when convenient.
+
