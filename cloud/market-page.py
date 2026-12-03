@@ -57,11 +57,12 @@ def parse(source,url):
     seller=offers.get('seller') if isinstance(offers,dict) else None
     seller_url=clean_url(seller.get('url') or seller.get('@id'),url) if isinstance(seller,dict) and (seller.get('url') or seller.get('@id')) else ''
     # Platform path is supporting evidence, never a sufficient classification alone.
-    path=bool(re.search(r'/dp/[A-Z0-9]{10}|/itm/\d+|/item/[^/]+/[^/]+|/\d+\.html|/p/[A-Z]{2,4}\d+|/ML[A-Z]-\d+',url,re.I))
+    catalog_url=bool(re.search(r'/(?:pic|pics|kq|hprm|jiage|hotitem|cppf|list/product|clist|zhuanti|showroom|listings|filter|brands|impcat|pros/list)(?:/|$)',url,re.I))
+    path=bool(not catalog_url and re.search(r'/dp/[A-Z0-9]{10}|/itm/\d+|/item/[^/]+/[^/]+|/\d+\.html|/p/[A-Z]{2,4}\d+|/ML[A-Z]-\d+',url,re.I))
     purchase=bool(re.search(r'add to cart|buy now|加入购物车|立即购买|カートに入れる|comprar|询价',body,re.I))
     description=bool(primary.xpath('.//*[@itemprop="description"]')) or len(body)>150
-    listing_heading=bool(re.search(r'^(?:search results?|category|catalog|all products|搜索|分类|検索|商品一覧)',title,re.I))
-    detail=bool(title and not listing_heading and images and (product and (identity or product.get('offers') or product.get('description')) or identity and (description or purchase) or path and purchase and len(primary.xpath('.//article'))<=1))
+    listing_heading=bool(re.search(r'^(?:search results?|category|catalog|all products|搜索|分类|検索|商品一覧)|(?:圖片|图片|商務搜索|商务搜索|聚合专区|厂家比价|\b\d+\s+listings\b)',title,re.I))
+    detail=bool(title and not catalog_url and not listing_heading and images and (product and (identity or product.get('offers') or product.get('description')) or identity and (description or purchase) or path and purchase and len(primary.xpath('.//article'))<=1))
     candidates=[]
     if not detail:
         for a in primary.xpath('.//a[@href]'):
@@ -85,7 +86,7 @@ def parse(source,url):
             label=(text(card)+' '+' '.join(card.xpath('.//img/@alt')))[:1500]
             if a.xpath('.//img') or text(a):candidates.append({'url':href,'text':label,'path':'product-card/a'})
     unique={x['url']:x for x in candidates if x['url']!=url}
-    list_signal=bool(re.search(r'search|category|catalog|store|shop|検索|搜索|分类',url+' '+body[:200],re.I))
+    list_signal=bool(catalog_url or re.search(r'search|category|catalog|store|shop|検索|搜索|分类|图片|圖片|批发|商務搜索|商务搜索',url+' '+body[:200],re.I))
     return {'type':'detail' if detail else 'list' if len(unique)>=2 and list_signal else 'unconfirmed','title':title,'content':body,'truncated':False if rakuten else len(text(primary))>16000,'imageUrls':images,'sku':sku,'sellerUrl':seller_url,'candidates':list(unique.values()),'signals':{'alignedProduct':bool(product),'identity':identity,'path':path,'purchase':purchase,'description':description,'rakutenPrimary':bool(rakuten)},'parserVersion':2 if rakuten else 1}
 if __name__=='__main__':
     value=json.load(sys.stdin)
