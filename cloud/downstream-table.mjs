@@ -1,5 +1,5 @@
-// Stage 1 (线索入表): Reuses the original Feishu History Workflow Webhook
-// (tbl76uhMEgt3fmQK / wkfQwGPTGxlwgiUq / FEISHU_HISTORY_WEBHOOK) without altering
+// Stage 1 (线索入表): Reuses the active Feishu History Workflow Webhook
+// (tbl76uhMEgt3fmQK / wkfCCuWm1JPV2qBa / FEISHU_HISTORY_WEBHOOK) without altering
 // table ID, numbering, field types, options, attachments, or transfer rules.
 // Enforces:
 // 1. Pre-flight & legacy stale-field audit (never silently drops fields);
@@ -15,15 +15,14 @@ import {
  beijingDate,
  digest,
  historyTable,
- historyWorkflow,
  reportKeys,
  validatePayload
 } from '../gateway/history-protocol.mjs';
-import {collectKnownLeadIdentities,reconcileStaleInFlight} from './downstream-state.mjs';
+import {ACTIVE_HISTORY_WORKFLOW,collectKnownLeadIdentities,reconcileStaleInFlight} from './downstream-state.mjs';
 import {buildLeadRelevanceNote,resolveLeadCountry} from './lead-enrichment.mjs';
 
 export const TARGET_HISTORY_TABLE=historyTable;
-export const TARGET_HISTORY_WORKFLOW=historyWorkflow;
+export const TARGET_HISTORY_WORKFLOW=ACTIVE_HISTORY_WORKFLOW;
 export const EXPECTED_INITIAL_PROCESSING_STATUS='待IP对接人初核';
 
 const sha256=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');

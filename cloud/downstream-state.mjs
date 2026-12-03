@@ -4,7 +4,7 @@
 // as an AES-GCM-256 encrypted envelope. Never logs secrets, webhooks, or notes.
 import {createHash} from 'node:crypto';
 import {seal,unseal} from './crypto.js';
-import {validReportDay,historyTable,historyWorkflow} from '../gateway/history-protocol.mjs';
+import {validReportDay,historyTable} from '../gateway/history-protocol.mjs';
 import {SOURCE_TABLE as ARCHIVE_SOURCE_TABLE} from './feishu-archive-map.mjs';
 
 export const DOWNSTREAM_STATE_PATH='downstream-delivery-state.json';
@@ -12,6 +12,7 @@ export const DOWNSTREAM_STATE_ROLE='downstream-state';
 export const DOWNSTREAM_STATE_FORMAT='fjd-downstream-state';
 export const DOWNSTREAM_STATE_VERSION=1;
 export const STALE_INFLIGHT_MS=20*60*1000;
+export const ACTIVE_HISTORY_WORKFLOW='wkfCCuWm1JPV2qBa';
 export const FEISHU_ARCHIVE_OVERVIEW_URL='https://fjdynamics.feishu.cn/docx/UZzZdC44dolRAqx2lFbcp4yKnVc';
 
 const sha256=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
@@ -59,7 +60,7 @@ export function ensureVersionState(state,{report_day,formalChecksum,sourceMeta=n
    tableEntry:{
     status:'pending',
     targetTable:historyTable,
-    workflowId:historyWorkflow,
+    workflowId:ACTIVE_HISTORY_WORKFLOW,
     items:{},
     lastErrorCode:null,
     updatedAt:ts
