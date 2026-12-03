@@ -2,7 +2,7 @@
 
 仅改变后续生成的消息卡片入口，不重发历史卡片，不更改正文或冻结快照。
 
-- 日报总览：https://fjdynamics.feishu.cn/docx/UZzZdC44dolRAqx2lFbcp4yKnVc
+- 日报总览（日报归档执行记录）：https://fjdynamics.feishu.cn/base/X9rmbnf25aBv7isYJvYcA9UfnIe?table=tblUcSezDdVSfWsa（历史云文档总览 `https://fjdynamics.feishu.cn/docx/UZzZdC44dolRAqx2lFbcp4yKnVc` 保留只读）
 - 历史监控线索表：https://fjdynamics.feishu.cn/base/X9rmbnf25aBv7isYJvYcA9UfnIe?table=tbl76uhMEgt3fmQK
 - 日归档来源：表 tblUcSezDdVSfWsa（日报归属日、飞书文档链接、归档状态）。
 

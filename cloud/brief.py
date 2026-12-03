@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-FEISHU_OVERVIEW = "https://fjdynamics.feishu.cn/docx/UZzZdC44dolRAqx2lFbcp4yKnVc"
+FEISHU_OVERVIEW = "https://fjdynamics.feishu.cn/base/X9rmbnf25aBv7isYJvYcA9UfnIe?table=tblUcSezDdVSfWsa"
 ARCHIVE_MAP = Path(__file__).resolve().parent.parent / "assets/feishu-daily-archives.json"
 
 def archived_report_url(day, map_path=None):

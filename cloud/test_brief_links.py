@@ -18,8 +18,10 @@ class BriefLinksTests(unittest.TestCase):
             self.assertIn('待归档', str(card))
             self.assertNotIn(url, str(card))
             self.assertIn(FEISHU_OVERVIEW, str(card))
+        self.assertEqual(FEISHU_OVERVIEW, 'https://fjdynamics.feishu.cn/base/X9rmbnf25aBv7isYJvYcA9UfnIe?table=tblUcSezDdVSfWsa')
         card = brief_card({}, '2026-10-27', {}, [])
         self.assertIn(url, str(card))
+        self.assertIn(FEISHU_OVERVIEW, str(card))
         self.assertNotIn('notion.', str(card))
 
     def test_invalid_conflicting_pending_and_missing_mapping(self):
