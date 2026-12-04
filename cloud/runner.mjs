@@ -21,7 +21,7 @@ import {checkUrlBatch} from './url-check.mjs';
 import {pendingBaseUrlChecks} from './base-url-queue.mjs';
 import {enqueueBaseStatus,deliverBaseStatus,baseStatusSummary} from './base-status.mjs';
 import {mergePublicBusinessState} from './public-business.mjs';
-import {activateReportCycles,updateCycleDraft,persistDraftProofs,restoreCycleDrafts,freezeReport,syncFormalReceipts} from './formal-reports.mjs';
+import {activateReportCycles,updateCycleDraft,persistDraftProofs,restoreCycleDrafts,recoverMissingConfirmedDrafts,freezeReport,syncFormalReceipts} from './formal-reports.mjs';
 import {cycleAt,cycleForDay,bjDay,addDay} from '../report-cycle.js';
 import {applyImageUpdates} from './image-updates.js';
 import {refreshPriorities,applyPriorityUpdates,priorityContext} from '../priority.js';
@@ -34,7 +34,7 @@ import {reportOverviews} from './report-overviews.mjs';
 import {applyRecordPolicy,deletedReportDays} from '../record-policy.js';
 import {siteCoverage} from '../coverage.js';
 import {mergeOwnership} from '../brand-ownership.js';
-import {dueActions,progressSnapshot,retryAfterAt} from './automation.mjs';
+import {dueActions,isSkippedReportDay,progressSnapshot,retryAfterAt} from './automation.mjs';
 import {createHash} from 'node:crypto';
 import {upgradeGlobalScope,nextDailyTime} from '../monitor-policy.js';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
@@ -280,7 +280,33 @@ async function main(){
  vault.integrationPolicy=historyIntegrationPolicy(config,vault.integrationPolicy);
  vault.version=2;if(!['images','url-check','history-sync','market-history'].includes(op))upgradeGlobalScope(vault.state);vault.state.monitor.updateChain||=[];vault.delivery||={receipts:{},pages:{},pushes:{}};vault.delivery.notificationsEnabled=config.feishuNotifications!==false&&!(typeof env==='object'&&env?.FJD_UPSTREAM_BOT_PAUSED==='true');
  // One-time policy activation starts the next complete evening cycle; no historical rebucketing.
- if(op!=='history-sync'){activateReportCycles(vault);draftReceipts=(await file('cycle-draft-receipts.json'))?.value||{};restoreCycleDrafts(vault.state,draftReceipts);}
+ if(op!=='history-sync'){
+  activateReportCycles(vault);
+  draftReceipts=(await file('cycle-draft-receipts.json'))?.value||{};
+  restoreCycleDrafts(vault.state,draftReceipts);
+  const recoveredDrafts=await recoverMissingConfirmedDrafts(vault.state,draftReceipts,{
+   skipDay:day=>deletedReportDays.includes(day)||isSkippedReportDay(day,config.skippedReportRanges||[]),
+   loadDraftAt:async(day,sha)=>{
+    if(typeof store.readJSONAt!=='function')return null;
+    try{
+     const atDelta=await store.readJSONAt(INCREMENTAL_CHECKPOINT_PATH,sha);
+     if(atDelta?.value){
+      const historicDelta=await unsealIncrementalCheckpoint(atDelta.value,password);
+      if(historicDelta?.reportDrafts?.[day])return historicDelta.reportDrafts[day];
+     }
+    }catch{}
+    try{
+     const atVault=await store.readJSONAt('vault.json',sha);
+     if(atVault?.value?.keyScheme==='data-password-v2'){
+      const historicVault=await unseal(atVault.value,password,'vault');
+      if(historicVault?.state?.monitor?.reportDrafts?.[day])return historicVault.state.monitor.reportDrafts[day];
+     }
+    }catch{}
+    return null;
+   }
+  });
+  if(recoveredDrafts.length)console.log('已按确认回执自动恢复截止前草稿 '+JSON.stringify(recoveredDrafts));
+ }
  if(imagePolicyActivated&&op==='images')adoptMonitorStatus(vault,publicRunStatus);
  if(imagePolicyActivated)await checkpoint({imagesOnly:true,progressOnly:true,verify:true});
  if(['save-only','recover-digest'].includes(op)){

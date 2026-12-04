@@ -254,9 +254,27 @@ export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',s
   }
  }
 
- // Persist active pre-cutoff drafts only on draft-capable checkpoints so cold restart
- // can verify cycle-draft-receipts and freeze formal reports without bloating mid-scan deltas.
- const reportDrafts=includeDrafts&&monitor.reportDrafts&&Object.keys(monitor.reportDrafts).length?structuredClone(monitor.reportDrafts):null;
+ // Persist full active drafts on draft-capable checkpoints, and always preserve
+ // already-confirmed pre-cutoff drafts for unsealed days so mid-run incremental
+ // checkpoints (e.g. startup/scan-batch) never wipe a confirmed draft on crash.
+ let reportDrafts=null;
+ if(monitor.reportDrafts&&Object.keys(monitor.reportDrafts).length){
+  if(includeDrafts){
+   reportDrafts=structuredClone(monitor.reportDrafts);
+  }else{
+   const preserved={};
+   for(const [day,d]of Object.entries(monitor.reportDrafts)){
+    if(monitor.formalReports?.[day])continue;
+    if(d?.savedAt&&d?.checkpointSha){
+     const {confirmed:_omitConfirmed,...compact}=d;
+     preserved[day]=structuredClone(compact);
+    }else if(d?.confirmed?.savedAt&&d?.confirmed?.checkpointSha){
+     preserved[day]=structuredClone(d.confirmed);
+    }
+   }
+   if(Object.keys(preserved).length)reportDrafts=preserved;
+  }
+ }
 
  // Diff deliveryReceipts against baseline so unchanged receipts/pages/layoutBlocks take 0 bytes.
  const deliveryReceipts={};

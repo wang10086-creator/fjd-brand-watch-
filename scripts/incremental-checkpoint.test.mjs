@@ -779,4 +779,123 @@ test('updateCycleDraft builds valid draft without cloning historic monitor.forma
  assert.match(state.monitor.reportDrafts['2026-11-27'].checksum,/^[a-f0-9]{64}$/);
 });
 
+test('mid-run incremental checkpoints (startup/scan-batch) preserve already-confirmed unsealed drafts and omit drafts once sealed',async()=>{
+ const {updateCycleDraft,cycleDraftProofs,restoreCycleDrafts,freezeReport}=await import('../cloud/formal-reports.mjs');
+ const {observe}=await import('../monitor.js');
+ const baseState=await initialState();
+ baseState.rows=[];
+ baseState.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const baseVault={version:2,revision:400,state:structuredClone(baseState),delivery:{receipts:{},pages:{},pushes:{}},runtime:{phase:'ready'}};
+ const baseline=captureCheckpointBaseline(baseVault);
+
+ const liveVault=structuredClone(baseVault);
+ const lead={id:'r-dec04',url:'https://dealer.example/fjd-dec04',title:'FJD Dec04',snippet:'Evidence',platform:'dealer',country:'US',firstSeen:'2026-12-03T13:30:00Z'};
+ observe(liveVault.state.monitor,[lead],liveVault.state.rows,{at:'2026-12-03T13:30:00Z',reportDay:'2026-12-04',runId:'run-dec04',query:'FJD AT2'});
+ liveVault.state.rows.push(lead);
+ updateCycleDraft(liveVault.state,'2026-12-03T22:55:35Z');
+ const proofs=cycleDraftProofs(liveVault.state,'2026-12-03T22:55:38.977Z','a'.repeat(40));
+ restoreCycleDrafts(liveVault.state,proofs);
+
+ // 1. startup checkpoint with includeDrafts:false MUST preserve the confirmed unsealed 2026-12-04 draft
+ liveVault.revision=401;
+ const startupDelta=buildIncrementalCheckpoint(liveVault,{baseline,caller:'startup',includeDrafts:false});
+ assert.ok(startupDelta.reportDrafts?.['2026-12-04'],'startup delta must preserve confirmed unsealed draft');
+ assert.equal(startupDelta.reportDrafts['2026-12-04'].checksum,proofs['2026-12-04'].checksum);
+ assert.equal(startupDelta.reportDrafts['2026-12-04'].savedAt,'2026-12-03T22:55:38.977Z');
+
+ // Cold restart after crash immediately following startup must still freeze 2026-12-04 cleanly!
+ const crashedRestore=structuredClone(baseVault);
+ assert.equal(applyIncrementalCheckpoint(crashedRestore,startupDelta).applied,true);
+ restoreCycleDrafts(crashedRestore.state,proofs);
+ const frozen=freezeReport(crashedRestore.state,'2026-12-04','2026-12-04T01:32:00Z');
+ assert.equal(frozen.sourceSavedAt,'2026-12-03T22:55:38.977Z');
+ assert.equal(verifyFormal(frozen),true);
+
+ // 2. When a newer unconfirmed draft wraps .confirmed, scan-batch preserves .confirmed cleanly
+ updateCycleDraft(liveVault.state,'2026-12-04T01:12:00Z');
+ assert.equal(liveVault.state.monitor.reportDrafts['2026-12-04'].savedAt,undefined);
+ assert.equal(liveVault.state.monitor.reportDrafts['2026-12-04'].confirmed.checksum,proofs['2026-12-04'].checksum);
+ liveVault.revision=402;
+ const batchDelta=buildIncrementalCheckpoint(liveVault,{baseline,caller:'scan-batch',includeDrafts:false});
+ assert.equal(batchDelta.reportDrafts['2026-12-04'].checksum,proofs['2026-12-04'].checksum);
+ assert.equal(batchDelta.reportDrafts['2026-12-04'].savedAt,'2026-12-03T22:55:38.977Z');
+
+ // 3. Once 2026-12-04 is sealed in formalReports, includeDrafts:false emits no reportDrafts
+ freezeReport(liveVault.state,'2026-12-04','2026-12-04T01:32:00Z');
+ liveVault.revision=403;
+ const afterSealDelta=buildIncrementalCheckpoint(liveVault,{baseline,caller:'report-after-delivery',includeDrafts:false});
+ assert.equal(afterSealDelta.reportDrafts,undefined);
+});
+
+test('recoverMissingConfirmedDrafts restores verified pre-cutoff draft from checkpointSha commit, skips retired days, and rejects tampering',async()=>{
+ const {updateCycleDraft,cycleDraftProofs,restoreCycleDrafts,recoverMissingConfirmedDrafts,freezeReport}=await import('../cloud/formal-reports.mjs');
+ const {observe}=await import('../monitor.js');
+ const baseState=await initialState();
+ baseState.rows=[];
+ baseState.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const baseVault={version:2,revision:500,state:structuredClone(baseState),delivery:{receipts:{},pages:{},pushes:{}},runtime:{phase:'ready'}};
+ const baseCipher=await seal(baseVault,PASSWORD,'vault');baseCipher.keyScheme='data-password-v2';
+ const mock=makeInMemoryGithubFetcher({'vault.json':baseCipher});
+ const store=createGithubStore({repository:'synthetic/repo',branch:'data-cloud',token:'tok',fetcher:mock.fetcher});
+ const baseline=captureCheckpointBaseline(baseVault);
+
+ // Commit 1: pre-cutoff finalize saves confirmed 2026-12-04 draft in checkpoint-delta.json
+ const liveVault=structuredClone(baseVault);
+ const lead={id:'r-rec04',url:'https://dealer.example/fjd-rec04',title:'FJD Rec04',snippet:'Evidence',platform:'dealer',country:'US',firstSeen:'2026-12-03T13:30:00Z'};
+ observe(liveVault.state.monitor,[lead],liveVault.state.rows,{at:'2026-12-03T13:30:00Z',reportDay:'2026-12-04',runId:'run-rec04',query:'FJD AT2'});
+ liveVault.state.rows.push(lead);
+ updateCycleDraft(liveVault.state,'2026-12-03T22:55:35Z');
+ liveVault.revision=501;
+ const draftDelta=buildIncrementalCheckpoint(liveVault,{baseline,caller:'finalize',includeDrafts:true});
+ const commit1=await store.write([{path:INCREMENTAL_CHECKPOINT_PATH,value:await sealIncrementalCheckpoint(draftDelta,PASSWORD)}]);
+ const proofs={
+  '2026-11-15':{checksum:'f'.repeat(64),savedAt:'2026-11-14T10:28:34.590Z',checkpointSha:'0'.repeat(40)},
+  ...cycleDraftProofs(liveVault.state,'2026-12-03T22:55:38.977Z',commit1.sha)
+ };
+
+ // Commit 2: simulate legacy bug where a subsequent checkpoint-delta.json dropped reportDrafts
+ const wipedDelta=structuredClone(draftDelta);
+ delete wipedDelta.reportDrafts;
+ wipedDelta.revision=502;
+ await store.write([{path:INCREMENTAL_CHECKPOINT_PATH,value:await sealIncrementalCheckpoint(wipedDelta,PASSWORD)}]);
+
+ // Cold restart loads vault + wiped delta -> reportDrafts['2026-12-04'] is missing
+ const restored=await unseal((await store.readJSON('vault.json')).value,PASSWORD,'vault');
+ const latestDelta=await unsealIncrementalCheckpoint((await store.readJSON(INCREMENTAL_CHECKPOINT_PATH)).value,PASSWORD);
+ applyIncrementalCheckpoint(restored,latestDelta);
+ restoreCycleDrafts(restored.state,proofs);
+ assert.equal(restored.state.monitor.reportDrafts?.['2026-12-04'],undefined);
+
+ const loadedDays=[];
+ const recovered=await recoverMissingConfirmedDrafts(restored.state,proofs,{
+  skipDay:day=>day>='2026-11-15'&&day<='2026-11-26',
+  loadDraftAt:async(day,sha)=>{
+   loadedDays.push(day);
+   const atDelta=await store.readJSONAt(INCREMENTAL_CHECKPOINT_PATH,sha);
+   return atDelta?.value?(await unsealIncrementalCheckpoint(atDelta.value,PASSWORD))?.reportDrafts?.[day]:null;
+  }
+ });
+ assert.deepEqual(loadedDays,['2026-12-04'],'must skip retired 2026-11-15 without reading git history');
+ assert.equal(recovered.length,1);
+ assert.equal(recovered[0].day,'2026-12-04');
+ assert.equal(recovered[0].checkpointSha,commit1.sha);
+
+ const frozen=freezeReport(restored.state,'2026-12-04','2026-12-04T01:32:00Z');
+ assert.equal(frozen.sourceSavedAt,'2026-12-03T22:55:38.977Z');
+ assert.equal(verifyFormal(frozen),true);
+
+ // Tampered historic draft or post-cutoff receipt must be rejected silently without modifying state
+ const tamperedState=structuredClone(baseState);
+ const badRecovered=await recoverMissingConfirmedDrafts(tamperedState,proofs,{
+  skipDay:day=>day>='2026-11-15'&&day<='2026-11-26',
+  loadDraftAt:async()=>{
+   const bad=structuredClone(draftDelta.reportDrafts['2026-12-04']);
+   bad.report.pending=999;
+   return bad;
+  }
+ });
+ assert.equal(badRecovered.length,0);
+ assert.equal(tamperedState.monitor.reportDrafts?.['2026-12-04'],undefined);
+});
+
 
