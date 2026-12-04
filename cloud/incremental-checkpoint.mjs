@@ -5,6 +5,16 @@ import {compactLeadForStorage,compactRunRecord} from './lead-retention.mjs';
 
 export const INCREMENTAL_CHECKPOINT_PATH='checkpoint-delta.json';
 export const SNAPSHOT_POINTER_PATH='snapshot-pointer.json';
+export const FORMAL_REPORT_PREFIX='formal-reports/';
+export const DELTA_REBASELINE_BYTES=4*1024*1024;
+export const formalReportPath=day=>{
+ if(typeof day!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(day))throw Error('正式日报归属日格式不正确');
+ return `${FORMAL_REPORT_PREFIX}${day}.json`;
+};
+export const parseFormalReportDay=path=>{
+ const match=typeof path==='string'?/^formal-reports\/(\d{4}-\d{2}-\d{2})\.json$/.exec(path):null;
+ return match?match[1]:null;
+};
 
 const OMITTED_DELIVERY_BODIES=new Set(['formalReports','events','reportOverviews','testOverviews']);
 const CURSOR_FIELDS=[
@@ -150,7 +160,7 @@ export function captureCheckpointBaseline(vault){
  };
 }
 
-export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',stage=null,includeDrafts=false,now=()=>new Date().toISOString()}={}){
+export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',stage=null,includeDrafts=false,externalFormalDays=null,now=()=>new Date().toISOString()}={}){
  const state=vault?.state||{};
  const monitor=state.monitor||{};
  const baseRows=baseline?.rows||new Map();
@@ -237,9 +247,11 @@ export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',s
   if(!baseline||baseline.coverageScopeDigests.get(day)!==sig)coverageScopesDelta[day]=structuredClone(scope);
  }
 
+ const externalSet=externalFormalDays instanceof Set?externalFormalDays:new Set(externalFormalDays||[]);
  const newFormalReports={};
  for(const [day,report]of Object.entries(monitor.formalReports||{})){
   if(!report||typeof report!=='object')continue;
+  if(externalSet.has(day))continue;
   const key=report.checksum||canonicalDigest(report);
   if(!baseline||!baseline.formalReportChecksums.has(day)||baseline.formalReportChecksums.get(day)!==key){
    newFormalReports[day]=structuredClone(report);
@@ -382,6 +394,26 @@ export async function unsealIncrementalCheckpoint(cipher,password){
  const delta=await unseal(cipher,password,'checkpoint-delta');
  if(delta?.format!=='fjd-incremental-checkpoint'||delta.version!==1)throw Error('增量检查点格式不正确');
  return delta;
+}
+
+export function incrementalDeltaBusinessDigest(delta){
+ if(!isPlainObject(delta))return canonicalDigest(null);
+ const {savedAt:_s,revision:_r,caller:_c,stage:_st,runtime:_rt,cursors,...rest}=delta;
+ const stableCursors=isPlainObject(cursors)?Object.fromEntries(Object.entries(cursors).filter(([k])=>k!=='cloudRevision')):cursors;
+ return canonicalDigest({...rest,cursors:stableCursors});
+}
+
+export async function sealExternalFormalReport(report,password){
+ const cipher=await seal(report,password,'formal-report');
+ cipher.keyScheme='data-password-v2';
+ return cipher;
+}
+
+export async function unsealExternalFormalReport(cipher,password){
+ if(cipher?.keyScheme&&cipher.keyScheme!=='data-password-v2')throw Error('外部正式日报密钥版本不受支持');
+ const report=await unseal(cipher,password,'formal-report');
+ if(!isPlainObject(report)||typeof report.day!=='string'||typeof report.checksum!=='string')throw Error('外部正式日报格式不正确');
+ return report;
 }
 
 function mergePushReceipts(existing={},incoming={}){
