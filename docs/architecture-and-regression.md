@@ -2706,4 +2706,16 @@ Full-budget tail & lossless delta hardening: guarded the tail `checkpoint()` in 
   2. `cloud/formal-reports.mjs` (`recoverMissingConfirmedDrafts`) & `cloud/runner.mjs`: On cold start, if an unsealed non-retired day has a valid pre-cutoff receipt (`checksum`, `savedAt < cutoffAt`, 40-hex `checkpointSha`) in `cycle-draft-receipts.json` whose draft is missing from the latest `checkpoint-delta.json`, read `checkpoint-delta.json` (fallback `vault.json`) at `proof.checkpointSha` via `store.readJSONAt`, strictly verify SHA-256 checksum & `verifyDraft(...)`, and restore the exact confirmed draft while skipping retired `skippedReportRanges` / `deletedReportDays`.
 - **Verification boundary**: Verified by new regression cases in `scripts/incremental-checkpoint.test.mjs`, `scripts/search-save-integrity.test.mjs`, `scripts/controlled-recovery.test.mjs`, cloud Python tests, and remote CI (`verify.yml`), followed by live `2026-12-04` seal & downstream delivery verification.
 
+### Follow-up: Stop quadratic GitHub repo quota bleed (`data-cloud` delta externalization + no-op skipping + auto-rebaseline & `main` snapshot throttling) (`2026-12-04`)
+- **Live audit finding (`2026-12-04`)**: Repository size reached `7.10 GiB` (doubling by `+3.5 GiB` in 7.75 days since the `2026-11-26` recovery), driven by two uncompressible blob loops:
+  1. `checkpoint-delta.json` grew linearly (`2.33 MiB` on `11-27` → `8.17 MiB` on `12-04`, `+0.85 MiB/day`) because `vault.json` had not re-baselined since `11-26` and every newly sealed `formalReports[day]` was repeatedly encrypted inside `checkpoint-delta.json` ~90×/day (`~750 MiB/day`, quadratic $O(N^2)$ trajectory).
+  2. `public-snapshot.json.gz` (`19.09 MB`) was committed to `main` ~7–8×/day (`~150 MiB/day`) on background `url-check`, `images`, zero-new-lead overnight scans, and even failed watchdog runs.
+- **Minimal compatible changes**:
+  1. `cloud/incremental-checkpoint.mjs` & `cloud/runner.mjs`: Externalize newly sealed immutable `formalReports[day]` into write-once encrypted per-day files (`formal-reports/YYYY-MM-DD.json`, loaded & SHA-256 verified on cold start before `vaultBaseline` capture) so `checkpoint-delta.json` only carries tiny `formalReportRefs` metadata.
+  2. `cloud/incremental-checkpoint.mjs` (`incrementalDeltaBusinessDigest`) & `cloud/runner.mjs`: Skip rewriting `checkpoint-delta.json` on pure-runtime `startup`/`stage-batch` checkpoints when business delta is unchanged (writing only `status.json`), and auto-rebaseline `vault.json` on `finalize` only if `checkpoint-delta.json` exceeds `DELTA_REBASELINE_BYTES` (`4 MiB`).
+  3. `cloud/web-snapshot.mjs` (`snapshotCoreDigest`, `minIntervalMs`) & `cloud/runner.mjs`: Throttle routine background `publishWebSnapshot` calls (`auto`, `images`, `url-check`, `base-evidence`) to 12h when core leads/formalReports/reviews are unchanged (and skip on failed `auto` runs), while keeping immediate publishing whenever a new lead, sealed daily report, or human review occurs.
+  4. `cloud/repo-recovery.mjs`: Added `formal-reports/` and `downstream-delivery-state.json` to preserved paths.
+- **Verification boundary**: Verified by new regression cases in `scripts/incremental-checkpoint.test.mjs`, existing `scripts/web-snapshot.test.mjs`, `scripts/repo-recovery.test.mjs`, cloud Python tests, and remote CI (`verify.yml`).
+
+
 

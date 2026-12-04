@@ -16,7 +16,8 @@ const MUST_PRESERVE_PREFIXES=[
  'maintenance-audits/',
  'credential-backups/',
  'inbox/',
- 'image-notes/'
+ 'image-notes/',
+ 'formal-reports/'
 ];
 const MUST_PRESERVE_EXACT=new Set([
  'status.json',
@@ -26,7 +27,8 @@ const MUST_PRESERVE_EXACT=new Set([
  'recovery-save-receipt.json',
  'public-dashboard.json',
  'checkpoint-delta.json',
- 'snapshot-pointer.json'
+ 'snapshot-pointer.json',
+ 'downstream-delivery-state.json'
 ]);
 const LATEST_SNAPSHOT_EXACT=new Set([
  'vault.json',

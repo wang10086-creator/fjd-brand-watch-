@@ -898,4 +898,100 @@ test('recoverMissingConfirmedDrafts restores verified pre-cutoff draft from chec
  assert.equal(tamperedState.monitor.reportDrafts?.['2026-12-04'],undefined);
 });
 
+test('externalized formal-reports/YYYY-MM-DD.json keeps checkpoint-delta.json compact and preserves full formalReports across cold restart',async()=>{
+ const {
+  formalReportPath,parseFormalReportDay,sealExternalFormalReport,unsealExternalFormalReport,incrementalDeltaBusinessDigest
+ }=await import('../cloud/incremental-checkpoint.mjs');
+ const baseState=await initialState();
+ baseState.rows=[];
+ baseState.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const baseVault={version:2,revision:600,state:structuredClone(baseState),delivery:{receipts:{},pages:{},pushes:{}},runtime:{phase:'ready'}};
+ const baseline=captureCheckpointBaseline(baseVault);
+
+ const liveVault=structuredClone(baseVault);
+ const bigBody={version:1,day:'2026-12-04',cycle:{id:'c04'},generatedAt:'2026-12-04T02:15:00Z',report:{body:'X'.repeat(50000)},overview:{day:'2026-12-04'},chain:[]};
+ const checksum=createHash('sha256').update(JSON.stringify(bigBody)).digest('hex');
+ liveVault.state.monitor.formalReports={'2026-12-04':{...bigBody,checksum,status:'pending'}};
+ liveVault.revision=601;
+
+ // Externalize 2026-12-04 once to formal-reports/2026-12-04.json -> delta omits 50 KB body!
+ const path=formalReportPath('2026-12-04');
+ assert.equal(path,'formal-reports/2026-12-04.json');
+ assert.equal(parseFormalReportDay(path),'2026-12-04');
+ assert.equal(parseFormalReportDay('formal-reports/bad.json'),null);
+ const extCipher=await sealExternalFormalReport(liveVault.state.monitor.formalReports['2026-12-04'],PASSWORD);
+ const extDays=new Set(['2026-12-04']);
+
+ // Update status to published after delivery -> formalReportRefs carries only tiny metadata
+ liveVault.state.monitor.formalReports['2026-12-04'].status='published';
+ liveVault.state.monitor.formalReports['2026-12-04'].publishedAt='2026-12-04T02:15:25Z';
+ liveVault.revision=602;
+ const delta=buildIncrementalCheckpoint(liveVault,{baseline,caller:'finalize',externalFormalDays:extDays});
+ assert.equal(delta.newFormalReports,undefined,'externalized day must not bloat checkpoint-delta.json');
+ assert.equal(delta.formalReportRefs['2026-12-04'].status,'published');
+ assert.ok(!JSON.stringify(delta).includes('X'.repeat(1000)));
+
+ // No-op runtime/stage/revision change yields identical business digest
+ const delta2=buildIncrementalCheckpoint({...liveVault,revision:603,state:{...liveVault.state,cloudRevision:603},runtime:{phase:'running',stage:'delivery'}},{baseline,caller:'stage-batch',stage:'delivery',externalFormalDays:extDays});
+ assert.equal(incrementalDeltaBusinessDigest(delta2),incrementalDeltaBusinessDigest(delta));
+
+ // Cold restart: load external formal-reports/2026-12-04.json then replay delta -> published status reconciled & checksum valid
+ const restored=structuredClone(baseVault);
+ const loadedReport=await unsealExternalFormalReport(extCipher,PASSWORD);
+ assert.equal(verifyFormal(loadedReport),true);
+ restored.state.monitor.formalReports={'2026-12-04':loadedReport};
+ assert.equal(applyIncrementalCheckpoint(restored,delta).applied,true);
+ assert.equal(restored.state.monitor.formalReports['2026-12-04'].status,'published');
+ assert.equal(restored.state.monitor.formalReports['2026-12-04'].publishedAt,'2026-12-04T02:15:25Z');
+ assert.equal(verifyFormal(restored.state.monitor.formalReports['2026-12-04']),true);
+});
+
+test('publishWebSnapshot throttles background url-check/image/updateChain churn within minIntervalMs while publishing new leads and sealed reports immediately',async()=>{
+ const {publishWebSnapshot}=await import('../cloud/web-snapshot.mjs');
+ const mock=makeInMemoryGithubFetcher({});
+ const store=createGithubStore({repository:'synthetic/repo',branch:'main',token:'tok',fetcher:mock.fetcher});
+ let pagesBuilds=0;
+ const pagesBuilder=async()=>{pagesBuilds++;};
+ const t0=Date.parse('2026-12-04T02:00:00Z');
+ const baseFeed={
+  version:1,revision:1,updatedAt:'2026-12-04T02:00:00Z',
+  rows:[{id:'r1',url:'https://shop.example/1',title:'FJD AT2',status:'pending',urlCheck:{checkedAt:'2026-12-04T01:00:00Z',state:'live'}}],
+  receipts:{},
+  monitor:{reportPolicy:REPORT_POLICY,formalReports:{'2026-12-04':{checksum:'a'.repeat(64),status:'published',publishedAt:'2026-12-04T02:00:00Z'}},observations:[],reviews:[],updateChain:[]}
+ };
+ const status={runtime:{phase:'ready'}};
+
+ // 1. Initial publish writes public-snapshot.json.gz + meta with coreDigest
+ const r1=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:baseFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0});
+ assert.equal(r1.skipped,false);
+ assert.equal(pagesBuilds,1);
+
+ // 2. Background urlCheck/imageEvidence/updateChain churn 1 hour later is throttled (0 writes to main!)
+ const churnFeed=structuredClone(baseFeed);
+ churnFeed.revision=2;churnFeed.updatedAt='2026-12-04T03:00:00Z';
+ churnFeed.rows[0].urlCheck={checkedAt:'2026-12-04T03:00:00Z',state:'live'};
+ churnFeed.rows[0].imageEvidence={at:'2026-12-04T03:00:00Z',checked:true};
+ churnFeed.monitor.updateChain.push({id:'ev-empty',day:'2026-12-05',at:'2026-12-04T03:00:00Z',added:0});
+ const r2=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:churnFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0+3600*1000});
+ assert.equal(r2.skipped,true);
+ assert.equal(r2.reason,'throttled-background-churn');
+ assert.equal(pagesBuilds,1);
+
+ // 3. Real new lead 2 hours later publishes IMMEDIATELY despite minIntervalMs
+ const leadFeed=structuredClone(churnFeed);
+ leadFeed.revision=3;leadFeed.updatedAt='2026-12-04T04:00:00Z';
+ leadFeed.rows.push({id:'r2',url:'https://shop.example/2',title:'FJD P3',status:'pending'});
+ const r3=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:leadFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0+2*3600*1000});
+ assert.equal(r3.skipped,false);
+ assert.equal(pagesBuilds,2);
+
+ // 4. Background churn after 13 hours (> 12h minIntervalMs) publishes cleanly
+ const laterFeed=structuredClone(leadFeed);
+ laterFeed.revision=4;laterFeed.updatedAt='2026-12-04T17:00:00Z';
+ laterFeed.rows[0].urlCheck={checkedAt:'2026-12-04T17:00:00Z',state:'live'};
+ const r4=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:laterFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0+15*3600*1000});
+ assert.equal(r4.skipped,false);
+ assert.equal(pagesBuilds,3);
+});
+
 
