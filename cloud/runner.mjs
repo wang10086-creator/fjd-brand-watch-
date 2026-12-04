@@ -567,7 +567,7 @@ async function main(){
  }else{
   try{
    const feed=publicFeed(vault.state,{revision:vault.revision,receipts:vault.delivery.receipts});
-   const published=await publishWebSnapshot({repository:config.repository,token:env.GITHUB_TOKEN,feed,status:publicStatus(),minIntervalMs:op==='auto'?WEB_SNAPSHOT_BACKGROUND_INTERVAL_MS:0});
+   const published=await publishWebSnapshot({repository:config.repository,token:env.GITHUB_TOKEN,feed,status:publicStatus(),minIntervalMs:op==='auto'?12*3600*1000:0});
    console.log(published?.skipped?('网站公开快照已跳过（'+published.reason+'）'):'网站公开快照已发布；等待 Pages 更新生效');
   }catch(error){console.warn('网站快照发布待重试；云端原台账与 Notion 归档保留：'+(error.status?'HTTP '+error.status:'网络或版本响应未确认'));}
  }
