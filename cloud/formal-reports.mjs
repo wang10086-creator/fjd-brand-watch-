@@ -98,3 +98,33 @@ export async function persistDraftProofs(state,checkpointResult,prior,write,at=n
  if(!/^[a-f0-9]{40}$/.test(receipt?.sha||''))throw Error('草稿确认回执持久化结果未确认，保留原草稿待核实');
  restoreCycleDrafts(state,next);return next;
 }
+
+export async function recoverMissingConfirmedDrafts(state,proofs={},{loadDraftAt,skipDay}={}){
+ const m=state?.monitor,policy=m?.reportPolicy;
+ if(!policy||typeof loadDraftAt!=='function')return [];
+ const recovered=[];
+ for(const [day,proof]of Object.entries(proofs||{})){
+  if(!day||day<policy.firstDay||m.formalReports?.[day])continue;
+  if(typeof skipDay==='function'&&skipDay(day))continue;
+  if(!proof||!(/^[a-f0-9]{64}$/.test(proof.checksum||''))||!(/^[a-f0-9]{40}$/.test(proof.checkpointSha||''))||!validTime(proof.savedAt))continue;
+  const cycle=cycleForDay(day,policy),cutoff=Date.parse(cycle.cutoffAt);
+  if(!Number.isFinite(cutoff)||Date.parse(proof.savedAt)>=cutoff)continue;
+  const existing=m.reportDrafts?.[day];
+  const hasValidExisting=Boolean(
+   (existing?.savedAt&&validTime(existing.savedAt)&&Date.parse(existing.savedAt)<cutoff&&existing.checksum===proof.checksum)
+   ||(existing?.confirmed?.savedAt&&validTime(existing.confirmed.savedAt)&&Date.parse(existing.confirmed.savedAt)<cutoff&&existing.confirmed.checksum===proof.checksum)
+  );
+  if(hasValidExisting)continue;
+  let candidate=null;
+  try{candidate=await loadDraftAt(day,proof.checkpointSha);}catch{continue;}
+  if(!candidate||typeof candidate!=='object')continue;
+  const target=candidate.checksum===proof.checksum?candidate:candidate.confirmed?.checksum===proof.checksum?candidate.confirmed:null;
+  if(!target)continue;
+  const hydrated={...structuredClone(snapshotPayload(target)),checksum:target.checksum,savedAt:proof.savedAt,checkpointSha:proof.checkpointSha};
+  try{verifyDraft(hydrated,day,cycle);}catch{continue;}
+  m.reportDrafts||={};
+  m.reportDrafts[day]=existing&&!existing.savedAt?{...existing,confirmed:hydrated}:hydrated;
+  recovered.push({day,checksum:proof.checksum,savedAt:proof.savedAt,checkpointSha:proof.checkpointSha});
+ }
+ return recovered;
+}
