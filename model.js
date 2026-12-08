@@ -3,7 +3,8 @@ import {chinaPlatforms} from './china.js?v=20261020-review';
 import {expansion} from './expansion.js?v=20261020-review';
 import {marketData,platforms,words,safeUrl,canonical,enrichLead,mergeRows,mergeBackup,normalizeSchedule,nextScheduleAt} from './core.js?v=20261023-url-r1';
 import {isCatalogOrListingPage} from './search-links.js';
-export {marketData,platforms,safeUrl,canonical,enrichLead,mergeRows,mergeBackup,normalizeSchedule,nextScheduleAt};
+import {AUTHORIZED_SELLERS_FILE,getAuthorizedSellers,loadAuthorizedSellers,platformExcludedTerms,matchAuthorizedSeller,isAuthorizedSeller} from './authorized-sellers.js';
+export {marketData,platforms,safeUrl,canonical,enrichLead,mergeRows,mergeBackup,normalizeSchedule,nextScheduleAt,AUTHORIZED_SELLERS_FILE,getAuthorizedSellers,loadAuthorizedSellers,matchAuthorizedSeller,isAuthorizedSeller};
 export const languageNames={en:'英语',de:'德语',fr:'法语',es:'西班牙语',it:'意大利语',nl:'荷兰语',pl:'波兰语',sv:'瑞典语',tr:'土耳其语',ja:'日语',ko:'韩语',ms:'马来语',id:'印尼语',th:'泰语',vi:'越南语',pt:'葡萄牙语',ar:'阿拉伯语',cs:'捷克语',sk:'斯洛伐克语',hu:'匈牙利语',zh:'简体中文','zh-Hans':'简体中文','zh-Hant':'繁体中文',hi:'印地语',ru:'俄语',el:'希腊语',bs:'波斯尼亚语',hy:'亚美尼亚语',ka:'格鲁吉亚语',he:'希伯来语'};
 words.ru={commerce:['купить','дилер','дистрибьютор'],official:['официальный','официальный дилер'],used:['б/у','восстановленный']};
 words.he={commerce:['קנייה','מפיץ','סוחר'],official:['רשמי','מפיץ מורשה'],used:['יד שנייה','מחודש']};
@@ -30,13 +31,15 @@ export function buildPlans(config,registry){
  for(const country of [...new Set(config.regions||[])].filter(c=>marketData[c]))prepared.set(country,selectedPlatforms.filter(p=>p.globalDomain||p.kind==='dealer'||p.markets[country]).map(p=>({p,langs:planLanguages(p,country,registry)})));
  const quote=x=>'"'+x.replaceAll('"','').slice(0,90)+'"';
  const models=String(config.models||'').split(/[,，\n]/).map(x=>x.trim()).filter(Boolean).slice(0,8),excluded=String(config.exclude||'').split(/[,，\n]/).map(x=>x.trim()).filter(Boolean).slice(0,8);
- const suffix=[models.length?'('+models.map(quote).join(' OR ')+')':'',...excluded.map(x=>'-'+quote(x))].filter(Boolean).join(' '),unique=new Map(),termsCache=new Map();
+ const unique=new Map(),termsCache=new Map();
  for(const aliases of groups){
   for(const [country,entries] of prepared){
    const countryAliases=aliases.filter(a=>territoryAllows(a,country,config));if(!countryAliases.length)continue;
    const aliasQuery='('+countryAliases.map(a=>{const r=config.termRules?.find(r=>r.text===a);return r?.requiresContext?'('+quote(a)+' ('+r.contextTerms.slice(0,8).map(quote).join(' OR ')+'))':quote(a)}).join(' OR ')+')';
    for(const {p,langs} of entries){
    const domain=p.markets[country]||p.globalDomain||'';
+   const planExcluded=[...new Set([...excluded,...platformExcludedTerms(p.id,domain)])];
+   const suffix=[models.length?'('+models.map(quote).join(' OR ')+')':'',...planExcluded.map(x=>'-'+quote(x))].filter(Boolean).join(' ');
    for(const lang of langs){
     const language=lang.language;
     if(!termsCache.has(language)){const terms=String(config.languageTerms?.[language]||'').split(/[,，\n]/).map(x=>x.trim()).filter(Boolean).slice(0,12);termsCache.set(language,terms.length?terms:words[language==='zh-Hans'?'zh':language]?.[config.intent||'commerce']||[]);}
@@ -45,7 +48,7 @@ export function buildPlans(config,registry){
     if(old){if(!old.countries.includes(country))old.countries.push(country);if(!old.languages.includes(language))old.languages.push(language);old.combinations++;continue;}
     const google='https://www.google.com/search?'+new URLSearchParams({q:query,gl:country.toLowerCase(),hl:language==='zh-Hant'?'zh-TW':language==='zh'?'zh-CN':language});
     const bing='https://www.bing.com/search?'+new URLSearchParams({q:query,setlang:language,cc:country});
-    unique.set(key,{id:'q:'+encodeURIComponent(key),country,platform:p.id,domain,language,query,models,excluded,keywords:[...countryAliases,...localized,...models],aliases:countryAliases,termRules:config.termRules||[],terms:localized,termTranslation:localized.length?'localized':'brand-only',searchUrl:google,bingUrl:bing,...lang,countries:[country],languages:[language],combinations:1});
+    unique.set(key,{id:'q:'+encodeURIComponent(key),country,platform:p.id,domain,language,query,models,excluded:planExcluded,keywords:[...countryAliases,...localized,...models],aliases:countryAliases,termRules:config.termRules||[],terms:localized,termTranslation:localized.length?'localized':'brand-only',searchUrl:google,bingUrl:bing,...lang,countries:[country],languages:[language],combinations:1});
    }
   }
  }
@@ -70,7 +73,7 @@ export function risk(row){
 export function counts(rows){return {total:rows.length,pending:rows.filter(r=>!r.status||r.status==='pending').length,attention:rows.filter(r=>risk(r).level!=='routine'&&r.status!=='cleared').length,high:rows.filter(r=>risk(r).level==='high').length,medium:rows.filter(r=>risk(r).level==='medium').length,routine:rows.filter(r=>risk(r).level==='routine').length}}
 const fold=x=>String(x||'').normalize('NFKC').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g,'');
 export function normalizeResults(items,plan,time=new Date().toISOString(),{allowListingSeed=false}={}){
- return items.filter(x=>safeUrl(x.url)&&matchedAliases(x,plan).length&&(allowListingSeed||!isCatalogOrListingPage(x))).filter(x=>!plan.domain||new URL(x.url).hostname===plan.domain||new URL(x.url).hostname.endsWith('.'+plan.domain)).map(x=>enrichLead({url:x.url,...(safeUrl(x.imageUrl||x.image_url)?{imageUrl:safeUrl(x.imageUrl||x.image_url)}:{}),...(Array.isArray(x.imageUrls)?{imageUrls:[...new Set(x.imageUrls.map(safeUrl).filter(Boolean))].slice(0,100)}:{}),title:x.title||x.url,snippet:String(x.content||'').slice(0,900),country:plan.country,language:plan.language,platform:plan.platform,query:plan.query,keywords:matchedAliases(x,plan),priorityTargets:plan.aliases,searchUrl:plan.searchUrl,source:'Tavily 公开网页索引 · 浏览器执行',verification:'search-index',checkedAt:time,imageMatch:'unverified',status:'pending',queryProvenance:'recorded'}));
+ return items.filter(x=>safeUrl(x.url)&&matchedAliases(x,plan).length&&(allowListingSeed||!isCatalogOrListingPage(x))&&!isAuthorizedSeller(x,plan)).filter(x=>!plan.domain||new URL(x.url).hostname===plan.domain||new URL(x.url).hostname.endsWith('.'+plan.domain)).map(x=>enrichLead({url:x.url,...(safeUrl(x.imageUrl||x.image_url)?{imageUrl:safeUrl(x.imageUrl||x.image_url)}:{}),...(Array.isArray(x.imageUrls)?{imageUrls:[...new Set(x.imageUrls.map(safeUrl).filter(Boolean))].slice(0,100)}:{}),title:x.title||x.url,snippet:String(x.content||'').slice(0,900),country:plan.country,language:plan.language,platform:plan.platform,query:plan.query,keywords:matchedAliases(x,plan),priorityTargets:plan.aliases,searchUrl:plan.searchUrl,source:'Tavily 公开网页索引 · 浏览器执行',verification:'search-index',checkedAt:time,imageMatch:'unverified',status:'pending',queryProvenance:'recorded'}));
 }
 export function normalizeConfig(data={}){
  return {...defaults,...data,platformTerritory:['all','listed','unlisted'].includes(data.platformTerritory)?data.platformTerritory:'all',aliases:Array.isArray(data.aliases)?[...new Set(data.aliases.map(String).filter(Boolean))]:defaults.aliases,regions:Array.isArray(data.regions)?data.regions.filter(c=>marketData[c]):defaults.regions,platforms:Array.isArray(data.platforms)?data.platforms.filter(id=>platforms.some(p=>p.id===id)):defaults.platforms,languageTerms:data.languageTerms&&typeof data.languageTerms==='object'?data.languageTerms:{},languageMode:data.languageMode==='relevant'?'relevant':'all'};

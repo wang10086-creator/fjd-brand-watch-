@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "description": "按平台维护的授权经销商过滤清单。后期新增授权经销商时，只需在 sellers 数组中追加一条记录（至少填写 platform 与 sellerNames，可选 domains / sellerUrls / queryExclude / enabled），云端定时检索、电商详情核验与浏览器手动检索会自动读取生效。",
+  "sellers": [
+    {
+      "id": "tmall-hongliang-hardware",
+      "platform": "tmall",
+      "platformLabel": "天猫",
+      "domains": [
+        "tmall.com",
+        "tmall.hk"
+      ],
+      "mirrorDomains": [
+        "taobao.com"
+      ],
+      "mirrorMarkers": [
+        "天猫",
+        "tmall"
+      ],
+      "sellerNames": [
+        "泓量五金专营店",
+        "泓量五金專營店"
+      ],
+      "sellerUrls": [],
+      "queryExclude": [
+        "泓量五金专营店"
+      ],
+      "enabled": true,
+      "note": "天猫平台授权经销商"
+    },
+    {
+      "id": "jd-hongliang-measuring",
+      "platform": "jd-cn",
+      "platformLabel": "京东",
+      "domains": [
+        "jd.com",
+        "jd.hk"
+      ],
+      "mirrorDomains": [],
+      "mirrorMarkers": [],
+      "sellerNames": [
+        "泓量测量工具专营店",
+        "泓量測量工具專營店"
+      ],
+      "sellerUrls": [],
+      "queryExclude": [
+        "泓量测量工具专营店"
+      ],
+      "enabled": true,
+      "note": "京东平台授权经销商"
+    }
+  ]
+}
