@@ -553,8 +553,9 @@ test('scan() passes incremental checkpoint options at start, batch, and end with
  for(const opts of checkpointCalls){
   assert.equal(opts.progressOnly,true);
   assert.equal(opts.incremental,true);
-  assert.ok(['scan-start','scan-batch'].includes(opts.caller));
+  assert.ok(['scan-start','scan-batch','scan-end'].includes(opts.caller));
  }
+ assert.equal(checkpointCalls.at(-1).caller,'scan-end');
 });
 
 test('publicStorageEntries atomically prunes obsolete public-parts files',()=>{
@@ -992,6 +993,74 @@ test('publishWebSnapshot throttles background url-check/image/updateChain churn 
  const r4=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:laterFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0+15*3600*1000});
  assert.equal(r4.skipped,false);
  assert.equal(pagesBuilds,3);
+});
+
+test('compactVaultForStorage strips externalized formalReports, compacts runs/history, and preserves published status via externalFormalRefs',async()=>{
+ const {compactVaultForStorage,reconcileFormalReportRefs,sealExternalFormalReport,unsealExternalFormalReport}=await import('../cloud/incremental-checkpoint.mjs');
+ const baseState=await initialState();
+ baseState.rows=[{id:'r1',url:'https://dealer.example/a',title:'FJD A',platform:'dealer',country:'US',status:'pending'}];
+ baseState.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const body={version:1,day:'2026-12-07',cycle:{id:'c07'},generatedAt:'2026-12-07T01:33:05Z',report:{body:'Z'.repeat(80000)},overview:{day:'2026-12-07'},chain:[]};
+ const checksum=createHash('sha256').update(JSON.stringify(body)).digest('hex');
+ baseState.monitor.formalReports={
+  '2026-12-07':{...body,checksum,status:'published',publishedAt:'2026-12-07T01:33:25Z',receipt:{checksum,savedAt:'2026-12-07T01:33:25Z'}}
+ };
+ const heavyRun={id:'run-1',reportDay:'2026-12-07',startedAt:'2026-12-06T22:00:00Z',items:[{query:'FJD AT2',plan:{id:'p1',platform:'dealer',domain:'dealer.example',aliases:['A','B','C'],termRules:[{k:'x'.repeat(2000)}]}}]};
+ baseState.monitor.runs=[heavyRun];
+ baseState.history=[structuredClone(heavyRun)];
+ const vault={version:2,revision:700,state:baseState,delivery:{receipts:{},pages:{},pushes:{},formalReports:{huge:'Y'.repeat(50000)}},runtime:{phase:'ready'}};
+
+ // External file saved when pending; vault.json compacted after published
+ const extCipher=await sealExternalFormalReport({...body,checksum,status:'pending'},PASSWORD);
+ const {state:persistedState,delivery:persistedDelivery}=compactVaultForStorage(vault,new Set(['2026-12-07']));
+ assert.equal(persistedState.monitor.formalReports['2026-12-07'],undefined,'externalized day must be omitted from vault.json');
+ assert.equal(persistedState.monitor.externalFormalRefs['2026-12-07'].status,'published');
+ assert.equal(persistedState.monitor.runs[0].items[0].plan.termRules,undefined,'runs plan termRules must be stripped');
+ assert.equal(persistedState.history[0].items[0].plan.termRules,undefined,'history plan termRules must be stripped');
+ assert.equal(persistedDelivery.formalReports,undefined);
+ assert.ok(!JSON.stringify(persistedState).includes('Z'.repeat(1000)));
+
+ // Cold start reloads formal-reports/2026-12-07.json (pending) then reconciles externalFormalRefs -> published & checksum valid
+ const reloaded={version:2,revision:700,state:structuredClone(persistedState),delivery:structuredClone(persistedDelivery)};
+ reloaded.state.monitor.formalReports['2026-12-07']=await unsealExternalFormalReport(extCipher,PASSWORD);
+ reconcileFormalReportRefs(reloaded.state.monitor.formalReports,reloaded.state.monitor.externalFormalRefs);
+ assert.equal(reloaded.state.monitor.formalReports['2026-12-07'].status,'published');
+ assert.equal(reloaded.state.monitor.formalReports['2026-12-07'].publishedAt,'2026-12-07T01:33:25Z');
+ assert.equal(verifyFormal(reloaded.state.monitor.formalReports['2026-12-07']),true);
+});
+
+test('reconstructPreCutoffDraftFromCommit rebuilds verifiable draft from pre-cutoff commit and rejects post-cutoff or empty commits',async()=>{
+ const {reconstructPreCutoffDraftFromCommit,freezeReport}=await import('../cloud/formal-reports.mjs');
+ const {observe}=await import('../monitor.js');
+ const state=await initialState();
+ state.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const lead={id:'r-dec08',url:'https://dealer.example/fjd-dec08',title:'FJD Dec08',snippet:'Evidence',platform:'dealer',country:'US',firstSeen:'2026-12-07T11:30:00Z'};
+ observe(state.monitor,[lead],state.rows,{at:'2026-12-07T11:30:00Z',reportDay:'2026-12-08',runId:'run-dec08',query:'FJD AT2'});
+ state.rows.push(lead);
+ state.monitor.runs.push({id:'run-dec08',reportDay:'2026-12-08',trigger:'schedule',startedAt:'2026-12-07T11:25:00Z',endedAt:'2026-12-07T11:31:00Z',planned:60,attempted:60,success:17,failed:43,added:1,running:false,items:[]});
+
+ const commitSha='c723b906d76fa22c044d82e157d1509b5036398f';
+ // Reject post-cutoff timestamp (>= 2026-12-08T01:20:00Z)
+ assert.throws(()=>reconstructPreCutoffDraftFromCommit({state,day:'2026-12-08',commitSha,committedAt:'2026-12-08T01:20:00Z'}),/截止前/);
+ // Reject invalid commitSha
+ assert.throws(()=>reconstructPreCutoffDraftFromCommit({state,day:'2026-12-08',commitSha:'bad',committedAt:'2026-12-07T23:58:41Z'}),/提交编号/);
+ // Reject empty activity day
+ assert.throws(()=>reconstructPreCutoffDraftFromCommit({state,day:'2026-12-09',commitSha,committedAt:'2026-12-08T23:58:41Z'}),/当期检索记录/);
+
+ // Accept valid pre-cutoff commit and freeze cleanly
+ const {draft,proof}=reconstructPreCutoffDraftFromCommit({state,day:'2026-12-08',commitSha,committedAt:'2026-12-07T23:58:41Z'});
+ assert.equal(proof.checkpointSha,commitSha);
+ assert.equal(proof.savedAt,'2026-12-07T23:58:41Z');
+ state.monitor.reportDrafts={'2026-12-08':draft};
+ const frozen=freezeReport(state,'2026-12-08','2026-12-08T06:30:00Z');
+ assert.equal(frozen.sourceSavedAt,'2026-12-07T23:58:41Z');
+ assert.equal(verifyFormal(frozen),true);
+
+ // Ensure scan.mjs uses caller:'scan-end' on completion and runner does not skip draft refresh for scan-end
+ const scanSrc=await readFile(new URL('../cloud/scan.mjs',import.meta.url),'utf8');
+ const runnerSrc=await readFile(new URL('../cloud/runner.mjs',import.meta.url),'utf8');
+ assert.match(scanSrc,/caller:'scan-end'/);
+ assert.doesNotMatch(runnerSrc,/skipDraftRefresh=.*'scan-end'/);
 });
 
 
