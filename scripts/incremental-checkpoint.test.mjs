@@ -1059,8 +1059,13 @@ test('reconstructPreCutoffDraftFromCommit rebuilds verifiable draft from pre-cut
  // Ensure scan.mjs uses caller:'scan-end' on completion and runner does not skip draft refresh for scan-end
  const scanSrc=await readFile(new URL('../cloud/scan.mjs',import.meta.url),'utf8');
  const runnerSrc=await readFile(new URL('../cloud/runner.mjs',import.meta.url),'utf8');
+ const cloudYml=await readFile(new URL('../.github/workflows/fjd-cloud.yml',import.meta.url),'utf8');
  assert.match(scanSrc,/caller:'scan-end'/);
  assert.doesNotMatch(runnerSrc,/skipDraftRefresh=.*'scan-end'/);
+ assert.match(runnerSrc,/import\s+\{[^}]*\breconstructPreCutoffDraftFromCommit\b[^}]*\}\s+from\s+'\.\/formal-reports\.mjs'/);
+ assert.match(runnerSrc,/r\.status!=='published'\|\|day===onlyDay/);
+ assert.match(runnerSrc,/delete vault\.delivery\.formalReports;/);
+ assert.match(cloudYml,/NODE_OPTIONS:\s*--max-old-space-size=4096/);
 });
 
 

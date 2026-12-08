@@ -21,7 +21,7 @@ import {checkUrlBatch} from './url-check.mjs';
 import {pendingBaseUrlChecks} from './base-url-queue.mjs';
 import {enqueueBaseStatus,deliverBaseStatus,baseStatusSummary} from './base-status.mjs';
 import {mergePublicBusinessState} from './public-business.mjs';
-import {activateReportCycles,updateCycleDraft,persistDraftProofs,restoreCycleDrafts,recoverMissingConfirmedDrafts,freezeReport,verifyFormal,syncFormalReceipts} from './formal-reports.mjs';
+import {activateReportCycles,updateCycleDraft,persistDraftProofs,restoreCycleDrafts,recoverMissingConfirmedDrafts,reconstructPreCutoffDraftFromCommit,freezeReport,verifyFormal,syncFormalReceipts} from './formal-reports.mjs';
 import {cycleAt,cycleForDay,bjDay,addDay} from '../report-cycle.js';
 import {applyImageUpdates} from './image-updates.js';
 import {refreshPriorities,applyPriorityUpdates,priorityContext} from '../priority.js';
@@ -272,8 +272,8 @@ async function delivery(operation,{onlyDay=null,save=checkpoint}={}){
  const root=join(tmpdir(),'fjd-cloud-'+(env.GITHUB_RUN_ID||crypto.randomUUID()));await mkdir(root,{recursive:true,mode:0o700});const path=join(root,'delivery.json');
  vault.delivery.reportPolicy=vault.state.monitor.reportPolicy;
  vault.delivery.notificationsEnabled=config.feishuNotifications!==false&&!(typeof env==='object'&&env?.FJD_UPSTREAM_BOT_PAUSED==='true');
- vault.delivery.formalReports=structuredClone(vault.state.monitor.formalReports||{});
- vault.delivery.events=vault.state.monitor.updateChain.map(({chartPng,...event})=>({...event,reportLayoutVersion:2}));
+ vault.delivery.formalReports=Object.fromEntries(Object.entries(vault.state.monitor.formalReports||{}).filter(([day,r])=>r&&typeof r==='object'&&(r.status!=='published'||day===onlyDay)).map(([day,r])=>[day,structuredClone(r)]));
+ vault.delivery.events=vault.delivery.reportPolicy&&operation!=='test-digest'?[]:vault.state.monitor.updateChain.map(({chartPng,...event})=>({...event,reportLayoutVersion:2}));
  vault.delivery.reportOverviews=vault.delivery.reportPolicy?Object.values(vault.delivery.formalReports).filter(r=>r.status!=='published').map(r=>({...structuredClone(r.overview),formalChecksum:r.checksum})):reportOverviews(vault.state);
  if(operation==='test-digest')vault.delivery.testOverviews=reportOverviews(vault.state);
  vault.delivery.deletedReportDays=onlyDay?[]:deletedReportDays;
@@ -306,7 +306,7 @@ async function delivery(operation,{onlyDay=null,save=checkpoint}={}){
   child.stdout.on('data',bytes=>{buffer+=bytes;const lines=buffer.split('\n');buffer=lines.pop();for(const line of lines)if(line.trim()==='CHECKPOINT')checkpointChain=checkpointChain.then(async()=>{vault.delivery=JSON.parse(await readFile(path,'utf8'));await save({caller:'python-ack'});child.stdin.write('ACK\n')}).catch(error=>{child.kill('SIGTERM');reject(error)})});
   child.stderr.on('data',()=>{});child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(Error('归档执行端中断，已确认的记录保留')));
  });
- await processDone;await checkpointChain;vault.delivery=JSON.parse(await readFile(path,'utf8'));delete vault.delivery.events;
+ await processDone;await checkpointChain;vault.delivery=JSON.parse(await readFile(path,'utf8'));delete vault.delivery.events;delete vault.delivery.formalReports;
 }
 function operation(){return resolveOperation(env)}
 function acknowledgeWorkflow(payload){if(/^[a-f0-9]{64}$/.test(payload.workflowFenceId||'')){vault.workflowAcknowledged||={};vault.workflowAcknowledged[payload.workflowFenceId]=new Date().toISOString()}}
@@ -421,32 +421,47 @@ async function main(){
    const cycle=cycleForDay(day,vault.state.monitor.reportPolicy),cutoff=Date.parse(cycle.cutoffAt);
    const existing=vault.state.monitor?.reportDrafts?.[day];
    if((existing?.savedAt&&Date.parse(existing.savedAt)<cutoff)||(existing?.confirmed?.savedAt&&Date.parse(existing.confirmed.savedAt)<cutoff))continue;
+   let step='commit-meta';
    try{
-    const commitObj=await github('/git/commits/'+commitSha);
-    const committedAt=commitObj?.committer?.date||commitObj?.author?.date;
+    const commitMeta=typeof store.readCommitAt==='function'?await store.readCommitAt(commitSha):null;
+    const committedAt=commitMeta?.committedAt||null;
+    if(!committedAt){vault.operationStatus.commitBackfill={day,step,outcome:'missing-commit-date'};continue;}
+    step='read-delta';
     const atDelta=typeof store.readJSONAt==='function'?await store.readJSONAt(INCREMENTAL_CHECKPOINT_PATH,commitSha):null;
-    if(!committedAt||!atDelta?.value)continue;
+    if(!atDelta?.value){vault.operationStatus.commitBackfill={day,step,outcome:'missing-delta'};continue;}
+    step='load-base';
     let historicVault=null;
-    const commitTree=await github('/git/trees/'+commitObj.tree.sha);
-    const vaultBlobSha=(commitTree?.tree||[]).find(e=>e.type==='blob'&&e.path==='vault.json')?.sha||null;
+    const vaultBlobSha=commitMeta.files?.get('vault.json')||null;
     if(vaultBlobSha&&saved?.sha&&vaultBlobSha===saved.sha&&preDeltaBase){
-     historicVault=structuredClone(preDeltaBase);
+     historicVault=preDeltaBase;
+     preDeltaBase=null;
     }else if(typeof store.readJSONAt==='function'){
      const atVault=await store.readJSONAt('vault.json',commitSha);
      if(atVault?.value?.keyScheme==='data-password-v2')historicVault=await unseal(atVault.value,password,'vault');
     }
-    if(!historicVault)continue;
+    if(!historicVault){vault.operationStatus.commitBackfill={day,step,outcome:'missing-base-vault'};continue;}
+    step='unseal-delta';
     const historicDelta=await unsealIncrementalCheckpoint(atDelta.value,password);
-    applyIncrementalCheckpoint(historicVault,historicDelta);
+    step='apply-delta';
+    const replayed=applyIncrementalCheckpoint(historicVault,historicDelta);
+    if(!replayed.applied){vault.operationStatus.commitBackfill={day,step,outcome:replayed.reason||'not-applied'};continue;}
+    step='policy';
     applyRecordPolicy(historicVault.state);refreshPriorities(historicVault.state);
+    step='reconstruct';
     const {draft,proof}=reconstructPreCutoffDraftFromCommit({state:historicVault.state,day,commitSha,committedAt});
     vault.state.monitor.reportDrafts||={};
     vault.state.monitor.reportDrafts[day]=draft;
     draftReceipts={...draftReceipts,[day]:proof};
+    step='save-receipt';
     await put('cycle-draft-receipts.json',draftReceipts);
+    vault.operationStatus.commitBackfill={day,step:'ok',outcome:'reconstructed',committedAt};
     console.log('已按截止前真实提交重建并确认草稿 '+JSON.stringify({day,commitSha,committedAt,checksum:proof.checksum}));
-   }catch(e){console.warn('截止前提交草稿重建未通过 '+JSON.stringify({day,errorClass:e?.name||'Error'}));}
+   }catch(e){
+    vault.operationStatus.commitBackfill={day,step,outcome:'error',errorClass:e?.name||'Error',httpStatus:Number.isInteger(e?.status)?e.status:null};
+    console.warn('截止前提交草稿重建未通过 '+JSON.stringify(vault.operationStatus.commitBackfill));
+   }
   }
+  preDeltaBase=null;
  }
  if(imagePolicyActivated&&op==='images')adoptMonitorStatus(vault,publicRunStatus);
  if(imagePolicyActivated)await checkpoint({imagesOnly:true,progressOnly:true,verify:true});

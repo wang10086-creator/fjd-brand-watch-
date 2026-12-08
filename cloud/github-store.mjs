@@ -102,6 +102,12 @@ export function createGithubStore({repository,branch,token,fetcher=fetch,wait=pa
   const entry=tree.tree.find(f=>f.type==='blob'&&f.path===name);
   return entry?readBlobJSON(entry.sha,new Map(tree.tree.filter(e=>e.type==='blob').map(e=>[e.path,e.sha]))):null;
  }
+ async function readCommitAt(commitSha){
+  if(!/^[a-f0-9]{40}$/.test(commitSha||''))throw Error('GitHub 历史提交编号无效');
+  const commit=await read('/git/commits/'+commitSha),tree=await read('/git/trees/'+commit.tree.sha);
+  const files=new Map((tree.tree||[]).filter(e=>e.type==='blob').map(e=>[e.path,e.sha]));
+  return {sha:commit.sha||commitSha,committedAt:commit.committer?.date||commit.author?.date||null,treeSha:commit.tree?.sha||null,files};
+ }
  async function verifyWrite(entries,commitSha){
   const commit=await read('/git/commits/'+commitSha),tree=await read('/git/trees/'+commit.tree.sha+'?recursive=1');
   if(tree.truncated)throw Error('GitHub 保存确认目录不完整');
@@ -177,5 +183,5 @@ export function createGithubStore({repository,branch,token,fetcher=fetch,wait=pa
   }
  }
  async function listFiles(prefix=''){const current=await snapshot();return [...current.files.keys()].filter(p=>!prefix||p.startsWith(prefix));}
- return {request,readBytes,readJSON,readJSONAt,verifyWrite,listFiles,write,putJSON:(path,value)=>write([{path,value}]),putBytes:(path,bytes)=>write([{path,bytes,bytesInput:true}],'Daily report data chart'),remove:path=>write([{path,remove:true}],'Remove completed monitor record')};
+ return {request,readBytes,readJSON,readJSONAt,readCommitAt,verifyWrite,listFiles,write,putJSON:(path,value)=>write([{path,value}]),putBytes:(path,bytes)=>write([{path,bytes,bytesInput:true}],'Daily report data chart'),remove:path=>write([{path,remove:true}],'Remove completed monitor record')};
 }
