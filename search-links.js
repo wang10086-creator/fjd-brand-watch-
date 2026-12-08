@@ -70,8 +70,11 @@ export function classifyListingUrl(rawUrl,title=''){
   if(/--c\d+/.test(pl)||(/^\/[a-z0-9_-]+\/?$/.test(pl)&&!pl.startsWith('/-/')))return 'agroline-category-or-shop';
  }
  if(matchHost('landwirt.com')){
+  if(host==='static.landwirt.com'&&pl.endsWith('.pdf'))return 'landwirt-static-pdf-brochure';
   if(!pl.includes('/detail/')&&/^\/(?:[a-z]{2}\/)?(?:brand-|kategorie-|traktorzubehoer\/|dodatna-oprema-|direktvermarktung\/|accesorii-tractoare\/|gebrauchtmaschinen\/)/.test(pl))return 'landwirt-category-or-brand';
  }
+ if(matchHost('bazar.bg')&&pl.startsWith('/obiavi/'))return 'bazar-category-list';
+ if(matchHost('ss.lv')&&!pl.startsWith('/msg/')&&(/(?:^|\/)today-\d+(?:\/|$)/.test(pl)||/\/page\d+\.html$/.test(pl)))return 'ss-category-list';
  if(matchHost('technikboerse.com')){
   if(/^\/(?:[a-z]{2}\/)?(?:gebraucht|marke|haendler)(?:\/|$)/.test(pl))return 'technikboerse-list-or-dealer';
  }

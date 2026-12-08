@@ -6,6 +6,7 @@ import {createHash} from 'node:crypto';
 import {seal,unseal} from './crypto.js';
 import {validReportDay,historyTable} from '../gateway/history-protocol.mjs';
 import {SOURCE_TABLE as ARCHIVE_SOURCE_TABLE} from './feishu-archive-map.mjs';
+import {listingIdentity} from '../lead-identity.js';
 
 export const DOWNSTREAM_STATE_PATH='downstream-delivery-state.json';
 export const DOWNSTREAM_STATE_ROLE='downstream-state';
@@ -147,13 +148,16 @@ export function isVersionComplete(versionState){
 export function collectKnownLeadIdentities(state){
  const bySourceId=new Map();
  const byUrlHash=new Map();
+ const byListingIdentity=new Map();
  for(const v of Object.values(state?.versions||{})){
   for(const item of Object.values(v?.tableEntry?.items||{})){
    if(!item?.source_id)continue;
+   const lid=item.listingIdentity||listingIdentity(item.lastPayload?.url||'')||null;
    const entry={
     source_id:item.source_id,
     canonicalUrlHash:item.canonicalUrlHash||null,
     actualUrlHash:item.actualUrlHash||null,
+    listingIdentity:lid,
     status:item.status,
     record_id:item.record_id||null,
     history_id:item.history_id||null,
@@ -170,9 +174,15 @@ export function collectKnownLeadIdentities(state){
      byUrlHash.set(h,entry);
     }
    }
+   if(lid){
+    const prevId=byListingIdentity.get(lid);
+    if(!prevId||item.status==='verified'||(prevId.status!=='verified'&&['accepted-unverified','uncertain','sending'].includes(item.status))){
+     byListingIdentity.set(lid,entry);
+    }
+   }
   }
  }
- return {bySourceId,byUrlHash};
+ return {bySourceId,byUrlHash,byListingIdentity};
 }
 
 export async function sealDownstreamState(state,password){

@@ -2739,6 +2739,18 @@ Full-budget tail & lossless delta hardening: guarded the tail `checkpoint()` in 
   5. Browser config UI (`config-view.js`): renders a read-only summary of active `authorized-sellers.json` entries in `检索规则`.
 - **Verification boundary**: Verified by `scripts/authorized-sellers.test.mjs`, `scripts/china-review.test.mjs`, `scripts/search-recovery.test.mjs`, `scripts/configuration-visual.test.mjs`, `scripts/cloud.test.mjs`, `cloud/test_market_seller.py`, and remote CI (`verify.yml`, including `lxml` HTML parser and full Node/Python suite).
 
+### Cross-variant listing identity deduplication (`lead-identity.js`, `2026-12-08`)
+- **Audit finding (`2026-12-08` leads & 355-row production snapshot)**:
+  - Three of the five `2026-12-08` leads were verified duplicates of `2026-10-18` Landwirt listings caused by locale path changes (`/fr/` → `/en/` for `6535454`, `/en/` → `/cs/` for `6535451`) and an auto-generated `static.landwirt.com` PDF brochure (`3744910`, previously also duplicated via `/sr/` and bare `landwirt.com/detail/`). The two `olx.ua` leads (`IDX0Wf7`, `IDZ6z5Q`) were verified genuinely new, though `m.olx.ua/d/uk/obyavlenie/...-IDZ6z5Q.html` carried the same mobile/locale duplication risk.
+  - Full 355-row snapshot audit also confirmed real cross-variant duplicates on `indiamart.com` (`www.` vs `m.`), `agroline.com` (UI modal query parameter), `apps.apple.com` (`platform=watch` vs `ipad`), and paginated category pages on `bazar.bg` / `ss.lv`.
+- **Minimal compatible design (zero historic key/checksum drift)**:
+  1. Preserved `canonical(url)` byte-identically for all historic keys so existing `m.known`, `m.observations`, `m.reviews`, `formalReports` checksums, and Feishu `source_id` records stay untouched.
+  2. Added shared [`lead-identity.js`](../lead-identity.js) (`listingIdentity`, `buildListingIdentityIndex`, `canonicalizeIncomingRows`) extracting strictly verified platform-unique listing IDs (preserving country domains, case-sensitive OLX/SS IDs, and Tmall/Taobao `skuId` variants; zero fuzzy title matching).
+  3. Wired cross-variant resolution into `core.js` (`mergeRows`, preserving anchor `url` and appending `alternateUrls`), `monitor.js` (`observe`, resolving variants as `repeat` hits with `variantUrl` provenance), `cloud/scan.mjs`, and browser `app.js`.
+  4. Added `static.landwirt.com/*.pdf`, `bazar.bg/obiavi/*`, and non-`/msg/` `ss.lv` category filters in `search-links.js`.
+  5. Extended downstream Stage 1 deduplication (`cloud/downstream-state.mjs`, `cloud/downstream-table.mjs`) with `byListingIdentity` across external Feishu readback rows, persisted encrypted state (`item.listingIdentity` / `item.lastPayload.url`), pre-cycle historical ledger rows, and same-batch incoming leads.
+- **Verification boundary**: Verified against all 355 live rows in `public-snapshot.json.gz` (7/7 real duplicate clusters caught, 0 false positives), new `scripts/lead-identity-dedup.test.mjs`, existing `scripts/listing-filter.test.mjs`, `scripts/downstream-pipeline.test.mjs`, `scripts/priority.test.mjs` (historic checksum stability), cloud Python tests, and remote CI (`verify.yml`).
+
 
 
 

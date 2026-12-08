@@ -20,6 +20,7 @@ import {
 } from '../gateway/history-protocol.mjs';
 import {ACTIVE_HISTORY_WORKFLOW,collectKnownLeadIdentities,reconcileStaleInFlight} from './downstream-state.mjs';
 import {buildLeadRelevanceNote,resolveLeadCountry} from './lead-enrichment.mjs';
+import {listingIdentity} from '../lead-identity.js';
 
 export const TARGET_HISTORY_TABLE=historyTable;
 export const TARGET_HISTORY_WORKFLOW=ACTIVE_HISTORY_WORKFLOW;
@@ -273,25 +274,28 @@ export function indexExistingTableRows(rows=[]){
  const bySourceId=new Map();
  const byCanonicalUrl=new Map();
  const byActualUrl=new Map();
+ const byListingIdentity=new Map();
  for(const r of rows||[]){
   if(!r||typeof r!=='object')continue;
   const rawUrl=typeof r.url==='string'?r.url:r.url?.link||'';
-  let clean=null,canon=null;
+  let clean=null,canon=null,lid=null;
   if(rawUrl){
-   try{clean=actualUrl(rawUrl);canon=canonical(clean);}catch{}
+   try{clean=actualUrl(rawUrl);canon=canonical(clean);lid=listingIdentity(clean);}catch{}
   }
   const entry={
    record_id:r.record_id||null,
    history_id:r.history_id||null,
    source_id:r.source_id||null,
    actualUrl:clean,
-   canonicalUrl:canon
+   canonicalUrl:canon,
+   listingIdentity:lid
   };
   if(entry.source_id)bySourceId.set(entry.source_id,entry);
   if(clean)byActualUrl.set(clean,entry);
   if(canon)byCanonicalUrl.set(canon,entry);
+  if(lid&&!byListingIdentity.has(lid))byListingIdentity.set(lid,entry);
  }
- return {bySourceId,byCanonicalUrl,byActualUrl};
+ return {bySourceId,byCanonicalUrl,byActualUrl,byListingIdentity};
 }
 
 export function deduplicateLead({lead,state,existingIndex=null,allowRetryVersionKey=null,allowRetrySourceId=''}={}){
@@ -300,21 +304,23 @@ export function deduplicateLead({lead,state,existingIndex=null,allowRetryVersion
  const source_id=lead.source_id||'lead-'+sha256(canon);
  const canonHash=sha256(canon);
  const actualHash=sha256(clean);
+ const lid=listingIdentity(clean);
 
  // 1. External existing Feishu table index (from readback or verified export)
  if(existingIndex){
   const bySid=existingIndex.bySourceId?.get(source_id)||null;
   const byAct=existingIndex.byActualUrl?.get(clean)||null;
   const byCan=existingIndex.byCanonicalUrl?.get(canon)||null;
+  const byLid=lid?existingIndex.byListingIdentity?.get(lid)||null:null;
   const byUrl=byAct||byCan;
   if(bySid&&byUrl&&bySid.record_id&&byUrl.record_id&&bySid.record_id!==byUrl.record_id){
    return {status:'conflict',reason:'source-id-and-url-record-conflict',match:bySid};
   }
-  const hit=bySid||byUrl;
+  const hit=bySid||byUrl||byLid;
   if(hit){
    return {
     status:'duplicate-existing',
-    matchedBy:bySid&&byUrl?'source_id+url':bySid?'source_id':'url',
+    matchedBy:bySid&&byUrl?'source_id+url':bySid?'source_id':byUrl?'url':'listing-identity',
     record_id:hit.record_id||null,
     history_id:hit.history_id||null
    };
@@ -325,12 +331,13 @@ export function deduplicateLead({lead,state,existingIndex=null,allowRetryVersion
  const known=collectKnownLeadIdentities(state);
  const stateBySid=known.bySourceId.get(source_id)||null;
  const stateByUrl=known.byUrlHash.get(actualHash)||known.byUrlHash.get(canonHash)||null;
- const stateHit=stateBySid||stateByUrl;
+ const stateByLid=lid?known.byListingIdentity?.get(lid)||null:null;
+ const stateHit=stateBySid||stateByUrl||stateByLid;
  if(stateHit){
   if(stateHit.status==='verified'||stateHit.status==='duplicate-existing'){
    return {
     status:'duplicate-existing',
-    matchedBy:stateBySid&&stateByUrl?'state:source_id+url':stateBySid?'state:source_id':'state:url',
+    matchedBy:stateBySid&&stateByUrl?'state:source_id+url':stateBySid?'state:source_id':stateByUrl?'state:url':'state:listing-identity',
     record_id:stateHit.record_id||null,
     history_id:stateHit.history_id||null
    };
@@ -438,6 +445,23 @@ export async function runTableEntryStage({
  if(staleChanged&&!dryRun)await persist('downstream: promote stale table sending to uncertain');
 
  const existingIndex=indexExistingTableRows(existingRows);
+ const priorLedgerByListingId=new Map();
+ const cycleStartMs=source?.cycle?.startAt?Date.parse(source.cycle.startAt):NaN;
+ const ledgerValues=ledgerRowsByKey instanceof Map?ledgerRowsByKey.values():Object.values(ledgerRowsByKey||{});
+ for(const row of ledgerValues){
+  if(!row?.url)continue;
+  const rowLid=listingIdentity(row.url);
+  if(!rowLid)continue;
+  const firstMs=Date.parse(row.firstSeen||row.checkedAt||'');
+  const earlier=Number.isFinite(firstMs)&&(Number.isFinite(cycleStartMs)?firstMs<cycleStartMs:Boolean(source?.report_day&&beijingDate(firstMs)<source.report_day));
+  if(!earlier)continue;
+  const rowCanon=canonical(row.url);
+  const prev=priorLedgerByListingId.get(rowLid);
+  if(!prev||firstMs<prev.firstMs){
+   priorLedgerByListingId.set(rowLid,{canonicalUrl:rowCanon,firstMs,history_id:row.history_id||null});
+  }
+ }
+ const batchSeenIdentities=new Set();
  const newLeads=(source.leads||[]).filter(l=>l.kind==='new');
  const audit=auditLegacyPreflightAndFields();
  const normalizedRetrySourceId=
@@ -524,6 +548,39 @@ export async function runTableEntryStage({
    continue;
   }
 
+  const leadLid=listingIdentity(lead.actualUrl||lead.url)||null;
+  const priorLedgerDup=leadLid?priorLedgerByListingId.get(leadLid):null;
+  if(priorLedgerDup&&priorLedgerDup.canonicalUrl!==lead.canonicalUrl){
+   stage.items[lead.source_id]={
+    source_id:lead.source_id,
+    canonicalUrlHash:lead.canonicalUrlHash,
+    actualUrlHash:lead.actualUrlHash,
+    listingIdentity:leadLid,
+    status:'duplicate-existing',
+    record_id:null,
+    history_id:priorLedgerDup.history_id,
+    matchedBy:'ledger:listing-identity',
+    verifiedAt:ts()
+   };
+   itemReports.push({source_id:lead.source_id,status:'duplicate-existing',matchedBy:'ledger:listing-identity',record_id:null});
+   continue;
+  }
+  if(leadLid&&batchSeenIdentities.has(leadLid)){
+   stage.items[lead.source_id]={
+    source_id:lead.source_id,
+    canonicalUrlHash:lead.canonicalUrlHash,
+    actualUrlHash:lead.actualUrlHash,
+    listingIdentity:leadLid,
+    status:'duplicate-existing',
+    record_id:null,
+    history_id:null,
+    matchedBy:'batch:listing-identity',
+    verifiedAt:ts()
+   };
+   itemReports.push({source_id:lead.source_id,status:'duplicate-existing',matchedBy:'batch:listing-identity',record_id:null});
+   continue;
+  }
+
   const dedup=deduplicateLead({
    lead,
    state,
@@ -536,6 +593,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'conflict',
     record_id:null,
     history_id:null,
@@ -549,6 +607,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'duplicate-existing',
     record_id:dedup.record_id,
     history_id:dedup.history_id,
@@ -563,6 +622,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'uncertain',
     history_id:dedup.history_id,
     lastErrorCode:dedup.reason
@@ -570,6 +630,7 @@ export async function runTableEntryStage({
    itemReports.push({source_id:lead.source_id,status:'uncertain',action:'halted-cross-version-inflight',reason:dedup.reason});
    continue;
   }
+  if(leadLid)batchSeenIdentities.add(leadLid);
 
   const ledgerRow=ledgerRowsByKey instanceof Map
    ?(ledgerRowsByKey.get(lead.canonicalUrl)||ledgerRowsByKey.get(lead.source_id)||null)
@@ -582,6 +643,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'blocked-fields',
     missingFields:candidate.missingFields,
     invalidFields:candidate.invalidFields,
@@ -597,6 +659,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'pending',
     history_id:candidate.payload.history_id,
     event_id:candidate.event_id,
@@ -611,6 +674,7 @@ export async function runTableEntryStage({
     source_id:lead.source_id,
     canonicalUrlHash:lead.canonicalUrlHash,
     actualUrlHash:lead.actualUrlHash,
+    ...(leadLid?{listingIdentity:leadLid}:{}),
     status:'pending',
     history_id:candidate.payload.history_id,
     event_id:candidate.event_id,
@@ -659,6 +723,7 @@ export async function runTableEntryStage({
    source_id:lead.source_id,
    canonicalUrlHash:lead.canonicalUrlHash,
    actualUrlHash:lead.actualUrlHash,
+   ...(leadLid?{listingIdentity:leadLid}:{}),
    status:'sending',
    record_id:null,
    history_id:effectiveCandidate.payload.history_id,

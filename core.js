@@ -7,6 +7,7 @@ import {globalPlatforms} from './global-platforms.js?v=20261020-review';
 import {overseasPlatforms} from './overseas-platforms.js?v=20261020-review';
 import {chinaPlatforms} from './china.js?v=20261020-review';
 import {expansion} from './expansion.js?v=20261020-review';
+import {listingIdentity,buildListingIdentityIndex} from './lead-identity.js';
 export const marketData = {
   IE:{name:'爱尔兰',lang:'en',language:'英语',area:'欧洲'},AT:{name:'奥地利',lang:'de',language:'德语',area:'欧洲'},CZ:{name:'捷克',lang:'cs',language:'捷克语',area:'欧洲'},SK:{name:'斯洛伐克',lang:'sk',language:'斯洛伐克语',area:'欧洲'},HU:{name:'匈牙利',lang:'hu',language:'匈牙利语',area:'欧洲'},
   KE:{name:'肯尼亚',lang:'en',language:'英语',area:'非洲'},GH:{name:'加纳',lang:'en',language:'英语',area:'非洲'},MA:{name:'摩洛哥',lang:'ar',language:'阿拉伯语',area:'非洲'},UG:{name:'乌干达',lang:'en',language:'英语',area:'非洲'},CI:{name:'科特迪瓦',lang:'fr',language:'法语',area:'非洲'},SN:{name:'塞内加尔',lang:'fr',language:'法语',area:'非洲'},
@@ -111,9 +112,24 @@ export function assess(row){
 }
 export function mergeRows(existing,incoming){
  const map=new Map(existing.filter(x=>canonical(x.url)).map(x=>[canonical(x.url),{...x,firstSeen:x.firstSeen||x.checkedAt,lastSeen:x.lastSeen||x.checkedAt}]));
- for(const row of incoming){const url=canonical(row.url);if(!url)continue;const seen=row.lastSeen||row.checkedAt||new Date().toISOString();const previous=map.get(url);
-  if(previous){const keep={...(previous.urlCheck||row.urlCheck?{urlCheck:mergeUrlChecks(previous.urlCheck,row.urlCheck)}:{}),...(!row.publicOnly&&((row.title&&row.title!==previous.title)||(row.snippet&&row.snippet!==previous.snippet)||(row.body&&row.body!==previous.body))?{publicOnly:false}:{}),...(previous.imageAnalysis&&(!row.imageAnalysis||previous.imageAnalysis.at>row.imageAnalysis.at)?{imageAnalysis:previous.imageAnalysis,imageUrl:previous.imageUrl}:{}),...(previous.reviewWorkflow||row.reviewWorkflow?{reviewWorkflow:mergeReviewWorkflows(previous.reviewWorkflow,row.reviewWorkflow)}:{}),...Object.fromEntries(['trademarkImageMatch','productImageMatch'].filter(k=>previous[k]||row[k]).map(k=>[k,mergeImageResult(previous[k],row[k])])),...(previous.imageEvidence||row.imageEvidence?{imageEvidence:mergeImageEvidence(previous.imageEvidence,row.imageEvidence)}:{}),...(previous.imageUrl?{imageUrl:previous.imageUrl}:{}),id:previous.id,reviewOutcome:previous.reviewOutcome,status:previous.status,note:previous.note,imageMatch:previous.imageMatch,confirmedIssue:previous.confirmedIssue,evidence:previous.evidence,reviewedAt:previous.reviewedAt,watch:previous.watch,decision:previous.decision,pageState:previous.pageState,needsRecheck:previous.needsRecheck,firstSeen:previous.firstSeen||seen};map.set(url,{...previous,...row,...keep,...(previous.priorityV2||row.priorityV2?{priorityV2:mergePriority(previous.priorityV2,row.priorityV2)}:{}),lastSeen:seen>(previous.lastSeen||'')?seen:previous.lastSeen,hitCount:Math.max(row.hitCount||1,(previous.hitCount||1)+(seen>(previous.lastSeen||'')?1:0)),keywords:[...new Set([...(previous.keywords||[]),...(row.keywords||[])])]});}
-  else map.set(url,{id:crypto.randomUUID(),status:'pending',note:'',imageMatch:'unverified',...row,url:safeUrl(row.url),firstSeen:row.firstSeen||seen,lastSeen:seen,hitCount:1});
+ const byId=buildListingIdentityIndex(existing,{},canonical);
+ for(const row of incoming){
+  const exactUrl=canonical(row.url);if(!exactUrl)continue;
+  const lid=listingIdentity(row.url);
+  const anchor=!map.has(exactUrl)&&lid?byId.get(lid):null;
+  const url=anchor?.key||exactUrl;
+  const seen=row.lastSeen||row.checkedAt||new Date().toISOString();
+  const previous=map.get(url);
+  if(previous){
+   const variantUrl=safeUrl(row.url);
+   const mergedAlternates=[...new Set([...(previous.alternateUrls||[]),...(row.alternateUrls||[]),...(variantUrl&&variantUrl!==previous.url?[variantUrl]:[])])].filter(u=>u&&u!==previous.url).slice(0,20);
+   const keep={...(previous.urlCheck||row.urlCheck?{urlCheck:mergeUrlChecks(previous.urlCheck,row.urlCheck)}:{}),...(!row.publicOnly&&((row.title&&row.title!==previous.title)||(row.snippet&&row.snippet!==previous.snippet)||(row.body&&row.body!==previous.body))?{publicOnly:false}:{}),...(previous.imageAnalysis&&(!row.imageAnalysis||previous.imageAnalysis.at>row.imageAnalysis.at)?{imageAnalysis:previous.imageAnalysis,imageUrl:previous.imageUrl}:{}),...(previous.reviewWorkflow||row.reviewWorkflow?{reviewWorkflow:mergeReviewWorkflows(previous.reviewWorkflow,row.reviewWorkflow)}:{}),...Object.fromEntries(['trademarkImageMatch','productImageMatch'].filter(k=>previous[k]||row[k]).map(k=>[k,mergeImageResult(previous[k],row[k])])),...(previous.imageEvidence||row.imageEvidence?{imageEvidence:mergeImageEvidence(previous.imageEvidence,row.imageEvidence)}:{}),...(previous.imageUrl?{imageUrl:previous.imageUrl}:{}),...(mergedAlternates.length?{alternateUrls:mergedAlternates}:{}),id:previous.id,url:previous.url,reviewOutcome:previous.reviewOutcome,status:previous.status,note:previous.note,imageMatch:previous.imageMatch,confirmedIssue:previous.confirmedIssue,evidence:previous.evidence,reviewedAt:previous.reviewedAt,watch:previous.watch,decision:previous.decision,pageState:previous.pageState,needsRecheck:previous.needsRecheck,firstSeen:previous.firstSeen||seen};
+   map.set(url,{...previous,...row,...keep,...(previous.priorityV2||row.priorityV2?{priorityV2:mergePriority(previous.priorityV2,row.priorityV2)}:{}),lastSeen:seen>(previous.lastSeen||'')?seen:previous.lastSeen,hitCount:Math.max(row.hitCount||1,(previous.hitCount||1)+(seen>(previous.lastSeen||'')?1:0)),keywords:[...new Set([...(previous.keywords||[]),...(row.keywords||[])])]});
+  }else{
+   const inserted={id:crypto.randomUUID(),status:'pending',note:'',imageMatch:'unverified',...row,url:safeUrl(row.url),firstSeen:row.firstSeen||seen,lastSeen:seen,hitCount:1};
+   map.set(url,inserted);
+   if(lid&&!byId.has(lid))byId.set(lid,{key:url,url:inserted.url,listingIdentity:lid});
+  }
  }return [...map.values()].map(r=>refreshPriority(r));
 }
 export function mergeBackup(existing,incoming){
