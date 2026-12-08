@@ -3,6 +3,7 @@ import {activityDay,mergeFormalReports} from './report-cycle.js';
 import {normalizedContent,changedContent,changeId,mergeContentChanges} from './content-changes.js?v=20261023-url-r1';
 import {manualReviewFields} from './review.js?v=20261020-review';
 import {canonical, safeUrl, risk} from './model.js?v=20261023-url-r1';
+import {listingIdentity,buildListingIdentityIndex} from './lead-identity.js';
 
 export const dayOf=(value=new Date())=>{const d=new Date(value);return Number.isNaN(+d)?'':new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(d)};
 export const shiftDay=(day,delta)=>new Date(Date.parse(day+'T12:00:00+08:00')+delta*86400000).toISOString().slice(0,10);
@@ -20,14 +21,31 @@ export function initMonitor(saved,rows,at=new Date().toISOString()){
 // A page has one observation per Beijing calendar day. Old rows establish a baseline,
 // never fabricated discoveries; separate queries for the same URL retain provenance.
 export function observe(m,rows,existing,{at=new Date().toISOString(),runId='manual',query='',searchUrl='',method='search',reportDay=null}={}){
- const prior=new Map(existing.map(r=>[keyOf(r),r]));const events=[];const seen=new Set();
- for(const row of rows){const key=keyOf(row);if(!key||seen.has(key))continue;seen.add(key);
+ const prior=new Map(existing.map(r=>[keyOf(r),r]));
+ const priorById=buildListingIdentityIndex(existing,m.known,canonical);
+ const batchById=new Map();
+ const events=[];const seen=new Set();
+ for(const row of rows){
+  const exactKey=keyOf(row);if(!exactKey)continue;
+  const lid=listingIdentity(row.url);
+  let key=exactKey,anchorUrl=null,variantUrl=null;
+  if(!prior.has(exactKey)&&!m.known[exactKey]&&lid){
+   const anchor=priorById.get(lid)||batchById.get(lid);
+   if(anchor){
+    key=anchor.key;
+    anchorUrl=anchor.url;
+    if(safeUrl(row.url)&&safeUrl(row.url)!==safeUrl(anchor.url))variantUrl=safeUrl(row.url);
+   }
+  }
+  if(seen.has(key))continue;seen.add(key);
+  if(lid&&!batchById.has(lid))batchById.set(lid,{key,url:anchorUrl||row.url});
   const old=prior.get(key),known=m.known[key],before=known?.snapshot||(old?snapshot(old):null);
-  const merged=old?{...old,...row,status:old.status,note:old.note,confirmedIssue:old.confirmedIssue,imageMatch:old.imageMatch,...(old.reviewWorkflow?{reviewWorkflow:old.reviewWorkflow,reviewOutcome:old.reviewOutcome}:{})}:row;
+  const resolvedUrl=old?.url||known?.snapshot?.url||anchorUrl||row.url;
+  const merged=old?{...old,...row,url:resolvedUrl,status:old.status,note:old.note,confirmedIssue:old.confirmedIssue,imageMatch:old.imageMatch,...(old.reviewWorkflow?{reviewWorkflow:old.reviewWorkflow,reviewOutcome:old.reviewOutcome}:{})}:{...row,url:resolvedUrl};
   const snap=snapshot(merged),queryKey=query||row.query||'',comparable=known?.variants?.[queryKey],signals=x=>{const z=risk({title:clean(x.title),snippet:clean(x.snippet)});return [z.claims,z.imitation,z.relabel].join('|')};
   const comparison=comparable||before,indexChanged=!!comparison&&(clean(comparison.title)!==clean(snap.title)||signals(comparison)!==signals(snap)||(!!comparable&&fingerprint(comparable)!==fingerprint(snap))),isNew=!before;
   const day=activityDay(m,at,reportDay),changed=modernChangeDay(day)?false:indexChanged,id='observation|'+day+'|'+key;let event=m.observations.find(e=>e.id===id);const previousKind=event?.kind;
-  const provenance={query:query||row.query||'',searchUrl:searchUrl||row.searchUrl||'',runId,at,method};
+  const provenance={query:query||row.query||'',searchUrl:searchUrl||row.searchUrl||'',runId,at,method,...(variantUrl?{variantUrl}:{})};
   if(!event){event={id,key,day,at,lastAt:at,kind:isNew?'new':changed?'changed':'repeat',method,before:changed?comparison:null,snapshot:snap,queries:[],hits:0};m.observations.push(event);}
   else if(changed&&event.kind==='repeat'){event.kind='changed';event.before=comparison;}
   if(changed&&event.kind==='changed'){
