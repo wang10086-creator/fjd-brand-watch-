@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {canonical} from '../model.js';
 import {seal,unseal} from './crypto.js';
-import {compactLeadForStorage,compactRunRecord} from './lead-retention.mjs';
+import {compactLeadForStorage,compactRowsForStorage,compactRunRecord} from './lead-retention.mjs';
 
 export const INCREMENTAL_CHECKPOINT_PATH='checkpoint-delta.json';
 export const SNAPSHOT_POINTER_PATH='snapshot-pointer.json';
@@ -46,7 +46,7 @@ function projectDeliveryReceipts(delivery){
  return out;
 }
 
-function formalReportRefs(formalReports){
+export function formalReportRefs(formalReports){
  const out={};
  for(const [day,report]of Object.entries(formalReports||{})){
   if(!report||typeof report!=='object')continue;
@@ -60,6 +60,50 @@ function formalReportRefs(formalReports){
   };
  }
  return out;
+}
+
+export function reconcileFormalReportRefs(formalReports,refs){
+ if(!isPlainObject(formalReports)||!isPlainObject(refs))return;
+ for(const [day,ref]of Object.entries(refs)){
+  const existing=formalReports[day];
+  if(!existing||!isPlainObject(ref))continue;
+  if(ref.checksum&&existing.checksum&&ref.checksum!==existing.checksum)continue;
+  if(ref.status==='published'||existing.status!=='published'){
+   if(ref.status)existing.status=ref.status;
+   if(ref.publishedAt)existing.publishedAt=ref.publishedAt;
+   if(ref.statusAt)existing.statusAt=ref.statusAt;
+   if(ref.receipt)existing.receipt=structuredClone(ref.receipt);
+  }
+ }
+}
+
+// Build a slim, lossless vault payload for full vault.json persistence:
+// strips omitted delivery projections, compacts irrelevant rows and duplicated
+// run-plan arrays, and omits formalReports already stored in formal-reports/*.json
+// while preserving their terminal status/receipt metadata in externalFormalRefs.
+export function compactVaultForStorage(vault,externalFormalDays=null){
+ const externalSet=externalFormalDays instanceof Set?externalFormalDays:new Set(externalFormalDays||[]);
+ const persistedDelivery={...(vault?.delivery||{})};
+ for(const key of OMITTED_DELIVERY_BODIES)delete persistedDelivery[key];
+ const state=vault?.state||{};
+ const monitor=state.monitor||{};
+ const retainedFormal={};
+ for(const [day,report]of Object.entries(monitor.formalReports||{})){
+  if(!externalSet.has(day))retainedFormal[day]=report;
+ }
+ const persistedMonitor={
+  ...monitor,
+  runs:(monitor.runs||[]).map(compactRunRecord),
+  formalReports:retainedFormal,
+  ...(externalSet.size?{externalFormalRefs:formalReportRefs(monitor.formalReports)}:{})
+ };
+ const persistedState={
+  ...state,
+  rows:compactRowsForStorage(state.rows),
+  history:(state.history||[]).map(compactRunRecord),
+  monitor:persistedMonitor
+ };
+ return {state:persistedState,delivery:persistedDelivery};
 }
 
 function stableRowDigest(row){
@@ -510,17 +554,7 @@ export function applyIncrementalCheckpoint(vault,delta){
  }
 
  // Reconcile formalReport status/receipt metadata without touching sealed payload checksums.
- for(const [day,ref]of Object.entries(delta.formalReportRefs||{})){
-  const existing=monitor.formalReports?.[day];
-  if(!existing)continue;
-  if(ref.checksum&&existing.checksum&&ref.checksum!==existing.checksum)continue;
-  if(ref.status==='published'||existing.status!=='published'){
-   if(ref.status)existing.status=ref.status;
-   if(ref.publishedAt)existing.publishedAt=ref.publishedAt;
-   if(ref.statusAt)existing.statusAt=ref.statusAt;
-   if(ref.receipt)existing.receipt=structuredClone(ref.receipt);
-  }
- }
+ reconcileFormalReportRefs(monitor.formalReports,delta.formalReportRefs);
 
  vault.delivery||={receipts:{},pages:{},pushes:{}};
  for(const [key,value]of Object.entries(delta.deliveryReceipts||{})){

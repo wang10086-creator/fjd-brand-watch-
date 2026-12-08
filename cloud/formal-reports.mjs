@@ -128,3 +128,19 @@ export async function recoverMissingConfirmedDrafts(state,proofs={},{loadDraftAt
  }
  return recovered;
 }
+
+// Strictly reconstruct a pre-cutoff cycle draft from an authenticated Git commit
+// whose commit timestamp and saved activity occurred strictly before cycle.cutoffAt.
+export function reconstructPreCutoffDraftFromCommit({state,day,commitSha,committedAt}){
+ const m=state?.monitor,policy=m?.reportPolicy;
+ if(!policy||!day||day<policy.firstDay)throw Error('该日期不适用受控截止前草稿重建');
+ if(!/^[a-f0-9]{40}$/.test(commitSha||''))throw Error('截止前提交编号无效');
+ if(!validTime(committedAt))throw Error('截止前提交时间无效');
+ const cycle=cycleForDay(day,policy),start=Date.parse(cycle.startAt),cutoff=Date.parse(cycle.cutoffAt),atMs=Date.parse(committedAt);
+ if(!Number.isFinite(start)||!Number.isFinite(cutoff)||atMs<start||atMs>=cutoff)throw Error('提交时间不在该期检索截止前窗口内');
+ if(!(m.runs||[]).some(r=>r?.reportDay===day))throw Error('截止前提交中不包含当期检索记录');
+ const built=buildReport(state,day,committedAt);
+ const draft={...built,savedAt:committedAt,checkpointSha:commitSha};
+ verifyDraft(draft,day,cycle);
+ return {draft,proof:{checksum:draft.checksum,savedAt:committedAt,checkpointSha:commitSha}};
+}

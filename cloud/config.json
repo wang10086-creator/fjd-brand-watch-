@@ -18,5 +18,8 @@
       "to": "2026-11-26",
       "reason": "GitHub quota outage window; skip stale outage days and resume sealing from 2026-11-27"
     }
-  ]
+  ],
+  "preCutoffDraftCommits": {
+    "2026-12-08": "c723b906d76fa22c044d82e157d1509b5036398f"
+  }
 }
