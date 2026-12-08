@@ -7,8 +7,43 @@ def text(node): return ' '.join(node.text_content().split())
 def clean_url(value,base):
     u=urlsplit(urljoin(base,value))
     return urlunsplit((u.scheme,u.netloc,u.path,u.query,'')) if u.scheme in ('http','https') and not u.username else ''
+def extract_seller_name(tree,raw_scripts):
+    rec_re=re.compile(r'recommend|related|suggest|advert|(?:^|[ _-])reviews?(?:$|[ _-])|猜你喜欢|相关推荐',re.I)
+    def in_rec(node):
+        cur=node
+        while cur is not None:
+            if rec_re.search(str(cur.get('id',''))+' '+str(cur.get('class',''))): return True
+            cur=cur.getparent()
+        return False
+    for xp in (
+        '//*[@itemprop="seller"]//*[@itemprop="name"]',
+        '//*[@itemprop="seller"]',
+        '//*[contains(@class,"slogo-shopname") or contains(@class,"shop-name") or contains(@class,"shopName") or contains(@class,"shop-title") or contains(@class,"shopHeader") or contains(@class,"J-hove-wrap") or @id="shop-info" or @id="shopName" or contains(@clstag,"shopname") or contains(@clstag,"shangjia")]'
+    ):
+        for node in tree.xpath(xp):
+            if in_rec(node): continue
+            for anchor in node.xpath('.//a[@title or normalize-space()]'):
+                if in_rec(anchor): continue
+                val=(anchor.get('title') or text(anchor)).strip()
+                if 2<=len(val)<=80: return val
+            val=(node.get('content') or node.get('title') or text(node)).strip()
+            if 2<=len(val)<=80: return val
+    script_re=re.compile(r'(?:["\']|\b)(?:shopName|venderName|sellerNick|shopTitle)(?:["\'])?\s*[:=]\s*(?:"((?:\\.|[^"\\]){2,300})"|\'((?:\\.|[^\'\\]){2,300})\')')
+    for blob in raw_scripts:
+        for m in script_re.finditer(blob):
+            raw=m.group(1) if m.group(1) is not None else m.group(2)
+            try:
+                val=str(json.loads('"'+raw.replace('"','\\"')+'"') if m.group(1) is None else json.loads('"'+raw+'"')).strip()
+                if 2<=len(val)<=80: return val
+            except (ValueError,TypeError): pass
+    return ''
+
 def parse(source,url):
     tree=html.fromstring(source);products=[]
+    titles=tree.xpath('//title')
+    page_title=text(titles[0])[:300] if titles else ''
+    raw_scripts=[s.text or '' for s in tree.xpath('//script')]
+    dom_seller_name=extract_seller_name(tree,raw_scripts)
     for script in tree.xpath('//script[@type="application/ld+json"]'):
         try:
             data=json.loads(script.text or '')
@@ -53,9 +88,11 @@ def parse(source,url):
     if not sku and len(ids)==1:sku=str(ids[0].get('content') or text(ids[0]))[:120]
     if rakuten:title,body,images,sku=rakuten['title'],rakuten['body'],rakuten['images'],rakuten['sku']
     identity=bool(sku)
-    offers=product.get('offers') or {}
-    seller=offers.get('seller') if isinstance(offers,dict) else None
+    raw_offers=product.get('offers')
+    offer_list=raw_offers if isinstance(raw_offers,list) else [raw_offers] if isinstance(raw_offers,dict) else []
+    seller=next((o.get('seller') for o in offer_list if isinstance(o,dict) and isinstance(o.get('seller'),dict)),None)
     seller_url=clean_url(seller.get('url') or seller.get('@id'),url) if isinstance(seller,dict) and (seller.get('url') or seller.get('@id')) else ''
+    seller_name=(str(seller.get('name') or '').strip() if isinstance(seller,dict) and seller.get('name') else dom_seller_name)[:120]
     # Platform path is supporting evidence, never a sufficient classification alone.
     catalog_url=bool(re.search(r'/(?:pic|pics|kq|hprm|jiage|hotitem|cppf|list/product|clist|zhuanti|showroom|listings|filter|brands|impcat|pros/list)(?:/|$)',url,re.I))
     path=bool(not catalog_url and re.search(r'/dp/[A-Z0-9]{10}|/itm/\d+|/item/[^/]+/[^/]+|/\d+\.html|/p/[A-Z]{2,4}\d+|/ML[A-Z]-\d+',url,re.I))
@@ -87,7 +124,7 @@ def parse(source,url):
             if a.xpath('.//img') or text(a):candidates.append({'url':href,'text':label,'path':'product-card/a'})
     unique={x['url']:x for x in candidates if x['url']!=url}
     list_signal=bool(catalog_url or re.search(r'search|category|catalog|store|shop|検索|搜索|分类|图片|圖片|批发|商務搜索|商务搜索',url+' '+body[:200],re.I))
-    return {'type':'detail' if detail else 'list' if len(unique)>=2 and list_signal else 'unconfirmed','title':title,'content':body,'truncated':False if rakuten else len(text(primary))>16000,'imageUrls':images,'sku':sku,'sellerUrl':seller_url,'candidates':list(unique.values()),'signals':{'alignedProduct':bool(product),'identity':identity,'path':path,'purchase':purchase,'description':description,'rakutenPrimary':bool(rakuten)},'parserVersion':2 if rakuten else 1}
+    return {'type':'detail' if detail else 'list' if len(unique)>=2 and list_signal else 'unconfirmed','title':title,'pageTitle':page_title,'content':body,'truncated':False if rakuten else len(text(primary))>16000,'imageUrls':images,'sku':sku,'sellerUrl':seller_url,'sellerName':seller_name,'candidates':list(unique.values()),'signals':{'alignedProduct':bool(product),'identity':identity,'path':path,'purchase':purchase,'description':description,'rakutenPrimary':bool(rakuten)},'parserVersion':2 if rakuten else 1}
 if __name__=='__main__':
     value=json.load(sys.stdin)
     print(json.dumps(parse(value['html'],value['url']),ensure_ascii=False))

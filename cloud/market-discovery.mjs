@@ -1,6 +1,7 @@
 import {spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {platforms,matchedAliases,enrichLead,normalizeResults} from '../model.js';
+import {isAuthorizedSeller,matchAuthorizedSeller,platformExcludedTerms} from '../authorized-sellers.js';
 import {imageMatches} from '../image-evidence.js';
 import {detectUrl,publicRequest,checkedUrl} from './url-check.mjs';
 // Additional direct-page requests, not search-index queries. One sequential worker.
@@ -17,6 +18,7 @@ async function primaryImageMatches(row,page,plan){
 }
 // Only module-produced, verified primary-product image evidence can bypass the text-only normalizer.
 export function marketRows(results,plan,at){return results.flatMap(r=>{
+ if(isAuthorizedSeller(r,plan))return [];
  const normal=normalizeResults([r],plan,at);let row=normal[0];
  if(!row&&r.marketEvidence?.imageMatches?.length&&inScope(r.url,plan.domain))row=enrichLead({url:r.url,title:r.title,snippet:r.content.slice(0,900),imageUrls:r.imageUrls,country:plan.country,language:plan.language,platform:plan.platform,query:plan.query,keywords:[],priorityTargets:plan.aliases,searchUrl:plan.searchUrl,source:'电商原页主商品图片核验',verification:'search-index',checkedAt:at,imageMatch:'unverified',status:'pending',queryProvenance:'recorded'});
  if(!row)return [];
@@ -37,13 +39,14 @@ export function marketBatch({limits={},clock=Date.now,deadline=Infinity,request=
  return {async expand(results,plan,previous={}){
   if(!marketSource(plan))return {results,discovery:{applied:false,reason:'not-explicit-market-source'}};
   const started=clock(),before=budget.remaining;end=Math.min(deadline,started+Math.max(0,cfg.durationMs-elapsed));
-  const signature=JSON.stringify([...(plan.platform==='rakuten'?['rakuten-v2']:[]),plan.platform,plan.domain,plan.aliases,plan.termRules||[]]);
+  const authTerms=platformExcludedTerms(plan.platform,plan.domain);
+  const signature=JSON.stringify([...(plan.platform==='rakuten'?['rakuten-v2']:[]),...(authTerms.length?['auth-v1',...authTerms]:[]),plan.platform,plan.domain,plan.aliases,plan.termRules||[]]);
   const kept=new Map(),identities=new Map(),pending=new Map(),observations=[],visited=new Set(),resolved={};let details=0;
   for(const [url,value] of Object.entries(previous.resolved||{}))if(previous.signature===signature&&value.expiresAt>started)resolved[url]=value;
   const defer=(task,reason,attempted=false)=>{const attempts=(task.attempts||0)+Number(attempted),retryAt=attempted?clock()+Math.min(86400000,1200000*2**Math.min(attempts-1,6)):task.retryAt||0;pending.set(task.url,{...task,reason,attempts,retryAt});};
   const tasks=new Map();
   // Existing unvisited frontier precedes rediscovered roots; failed URLs back off independently.
-  for(const r of [...(previous.pending||[]),...results]){try{const url=productUrl(r.url);if(!tasks.has(url))tasks.set(url,{...(r.httpStatus!==undefined?{httpStatus:r.httpStatus,finalUrl:r.finalUrl,checkedAt:r.checkedAt}:{}),url,entry:r.entry||r.url,origins:r.origins||[r.entry||r.url],depth:r.depth||0,attempts:r.attempts||0,retryAt:r.retryAt||0,reason:r.reason});else tasks.get(url).origins=[...new Set([...tasks.get(url).origins,r.entry||r.url])];}catch{observations.push({type:'unconfirmed',reason:'unsafe-url',retained:false})}}
+  for(const r of [...(previous.pending||[]),...results]){try{const url=productUrl(r.url);const preAuth=matchAuthorizedSeller(r,plan);if(preAuth){observations.push({url,entry:r.entry||r.url,type:'detail',retained:false,reason:'authorized-seller-filtered',authorizedSeller:preAuth.id});resolved[url]={expiresAt:started+6*3600000};continue;}if(!tasks.has(url))tasks.set(url,{...(r.httpStatus!==undefined?{httpStatus:r.httpStatus,finalUrl:r.finalUrl,checkedAt:r.checkedAt}:{}),url,entry:r.entry||r.url,origins:r.origins||[r.entry||r.url],depth:r.depth||0,attempts:r.attempts||0,retryAt:r.retryAt||0,reason:r.reason});else tasks.get(url).origins=[...new Set([...tasks.get(url).origins,r.entry||r.url])];}catch{observations.push({type:'unconfirmed',reason:'unsafe-url',retained:false})}}
   const visit=async task=>{
    const {url,entry,depth}=task;if(visited.has(url))return;visited.add(url);
    if(!inScope(url,plan.domain)){observations.push({url,entry,type:'unconfirmed',retained:false,reason:'candidate-outside-target'});return}
@@ -54,6 +57,12 @@ export function marketBatch({limits={},clock=Date.now,deadline=Infinity,request=
    let page;try{details++;page=await load(url)}catch{defer(task,'fetch-or-parser-unconfirmed',true);return}
    if(!inScope(page.finalUrl,plan.domain)){defer(task,'redirect-scope-unconfirmed',true);return}
    if(page.type==='detail'){
+    const authMatch=matchAuthorizedSeller({url:page.finalUrl,finalUrl:page.finalUrl,title:page.title,pageTitle:page.pageTitle,content:page.content,sellerName:page.sellerName,sellerUrl:page.sellerUrl},plan);
+    if(authMatch){
+     observations.push({url,entry,finalUrl:page.finalUrl,type:'detail',retained:false,reason:'authorized-seller-filtered',authorizedSeller:authMatch.id,httpStatus:page.httpStatus});
+     resolved[url]={expiresAt:started+6*3600000};
+     return;
+    }
     const matching=matchedAliases(page,plan);let imageRow={},matches=[];
     if(!matching.length&&verifyImages&&page.imageUrls.length&&end-clock()>=1000){
      imageRow={url:page.finalUrl,title:page.title,snippet:page.content.slice(0,900),imageUrls:page.imageUrls};
@@ -61,13 +70,13 @@ export function marketBatch({limits={},clock=Date.now,deadline=Infinity,request=
     }
     const retained=!!(matching.length||matches.length),reason=matching.length?'primary-product-text-match':matches.length?'primary-product-image-match':'primary-product-relevance-unconfirmed';
     observations.push({url,entry,finalUrl:page.finalUrl,type:'detail',retained,reason,httpStatus:page.httpStatus});
-    if(retained){const u=new URL(page.finalUrl);const identity=page.sku&&page.sellerUrl?JSON.stringify([plan.platform,u.hostname,page.sellerUrl,page.sku,u.search]):null;const outputUrl=identity&&identities.get(identity)||page.finalUrl;if(identity)identities.set(identity,outputUrl);const old=kept.get(outputUrl);kept.set(outputUrl,{...imageRow,url:outputUrl,title:page.title,content:page.content,imageUrls:page.imageUrls,marketEvidence:{parserVersion:page.parserVersion||1,at:page.at,sku:page.sku,sellerUrl:page.sellerUrl||'',identity,finalUrl:page.finalUrl,signals:page.signals,matchedAliases:matching,imageMatches:matches,region:'primary-product',excerpt:page.content.slice(0,1500),origins:[...new Set([...(old?.marketEvidence.origins||[]),...(task.origins||[entry])])],candidateUrl:url,redirects:page.redirects||[]}});resolved[url]={expiresAt:started+6*3600000,result:kept.get(outputUrl)};}
+    if(retained){const u=new URL(page.finalUrl);const identity=page.sku&&page.sellerUrl?JSON.stringify([plan.platform,u.hostname,page.sellerUrl,page.sku,u.search]):null;const outputUrl=identity&&identities.get(identity)||page.finalUrl;if(identity)identities.set(identity,outputUrl);const old=kept.get(outputUrl);kept.set(outputUrl,{...imageRow,url:outputUrl,title:page.title,pageTitle:page.pageTitle||'',sellerName:page.sellerName||'',content:page.content,imageUrls:page.imageUrls,marketEvidence:{parserVersion:page.parserVersion||1,at:page.at,sku:page.sku,sellerUrl:page.sellerUrl||'',sellerName:page.sellerName||'',identity,finalUrl:page.finalUrl,signals:page.signals,matchedAliases:matching,imageMatches:matches,region:'primary-product',excerpt:page.content.slice(0,1500),origins:[...new Set([...(old?.marketEvidence.origins||[]),...(task.origins||[entry])])],candidateUrl:url,redirects:page.redirects||[]}});resolved[url]={expiresAt:started+6*3600000,result:kept.get(outputUrl)};}
     else defer(task,reason,true); // Incomplete image verification is not a final negative.
     return;
    }
    if(page.type!=='list'){defer({...task,httpStatus:page.httpStatus??null,finalUrl:page.finalUrl,checkedAt:new Date(clock()).toISOString()},page.reason||'page-type-unconfirmed',true);return}
    observations.push({url,entry,type:'list',retained:false,reason:'discovery-only',httpStatus:page.httpStatus});
-   const links=page.candidates.filter(x=>inScope(x.url,plan.domain)&&matchedAliases({title:x.text,content:''},plan).length);
+   const links=page.candidates.filter(x=>inScope(x.url,plan.domain)&&matchedAliases({title:x.text,content:''},plan).length&&!isAuthorizedSeller({url:x.url,title:x.text,content:''},plan));
    // Persist the complete relevant frontier, not only the first five. Never follow a detail's recommendations.
    for(let i=0;i<links.length;i++){const next={url:productUrl(links[i].url),entry,depth:depth+1,attempts:0,retryAt:0,extractionPath:links[i].path};if(resolved[next.url]||visited.has(next.url))continue;if(i>=cfg.candidates||depth>=cfg.depth){defer(next,depth>=cfg.depth?'depth-limit':'candidate-budget');continue}await visit(next)}
    resolved[url]={expiresAt:started+6*3600000};
