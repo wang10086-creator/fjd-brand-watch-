@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "按平台维护的授权经销商过滤清单。后期新增授权经销商时，只需在 sellers 数组中追加一条记录（至少填写 platform 与 sellerNames，可选 domains / sellerUrls / queryExclude / enabled），云端定时检索、电商详情核验与浏览器手动检索会自动读取生效。",
+  "description": "按平台维护的授权经销商过滤清单。后期新增授权经销商时，只需在 sellers 数组中追加一条记录（至少填写 platform 与 sellerNames，可选 domains / sellerUrls / queryExclude / validFrom / validUntil / enabled；日期 YYYY-MM-DD 按北京时间含首尾生效），云端定时检索、电商详情核验与浏览器手动检索会自动读取生效。",
   "sellers": [
     {
       "id": "tmall-hongliang-hardware",
@@ -48,6 +48,79 @@
       ],
       "enabled": true,
       "note": "京东平台授权经销商"
+    },
+    {
+      "id": "jd-dingfeng-surveying",
+      "platform": "jd-cn",
+      "platformLabel": "京东",
+      "domains": [
+        "jd.com",
+        "jd.hk"
+      ],
+      "mirrorDomains": [],
+      "mirrorMarkers": [],
+      "sellerNames": [
+        "鼎峰测绘仪器专营店",
+        "鼎峰測繪儀器專營店"
+      ],
+      "sellerUrls": [],
+      "queryExclude": [
+        "鼎峰测绘仪器专营店"
+      ],
+      "validFrom": "2026-01-01",
+      "validUntil": "2026-12-31",
+      "enabled": true,
+      "note": "京东平台授权经销商（授权有效期：2026年期间）"
+    },
+    {
+      "id": "taobao-dingfeng-surveying",
+      "platform": "taobao",
+      "platformLabel": "淘宝",
+      "domains": [
+        "taobao.com"
+      ],
+      "mirrorDomains": [],
+      "mirrorMarkers": [],
+      "sellerNames": [
+        "鼎峰测绘仪器",
+        "鼎峰測繪儀器"
+      ],
+      "sellerUrls": [],
+      "queryExclude": [
+        "鼎峰测绘仪器"
+      ],
+      "validFrom": "2026-01-01",
+      "validUntil": "2026-12-31",
+      "enabled": true,
+      "note": "淘宝平台授权经销商（授权有效期：2026年期间）"
+    },
+    {
+      "id": "tmall-dingfeng-hardware",
+      "platform": "tmall",
+      "platformLabel": "天猫",
+      "domains": [
+        "tmall.com",
+        "tmall.hk"
+      ],
+      "mirrorDomains": [
+        "taobao.com"
+      ],
+      "mirrorMarkers": [
+        "天猫",
+        "tmall"
+      ],
+      "sellerNames": [
+        "鼎峰五金专营店",
+        "鼎峰五金專營店"
+      ],
+      "sellerUrls": [],
+      "queryExclude": [
+        "鼎峰五金专营店"
+      ],
+      "validFrom": "2026-01-01",
+      "validUntil": "2026-12-31",
+      "enabled": true,
+      "note": "天猫平台授权经销商（授权有效期：2026年期间）"
     }
   ]
 }
