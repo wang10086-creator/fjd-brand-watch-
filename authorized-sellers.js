@@ -48,6 +48,47 @@ function normalizeSellerUrlPattern(raw){
  }catch{return s.replace(/^https?:\/\//,'').replace(/\/+$/,'');}
 }
 
+function parseValidityBound(raw,endOfDay=false){
+ if(raw===undefined||raw===null||String(raw).trim()==='')return {text:'',ms:null,invalid:false};
+ const s=String(raw).trim();
+ const dateOnly=/^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+ if(dateOnly){
+  const y=Number(dateOnly[1]),m=Number(dateOnly[2]),d=Number(dateOnly[3]);
+  const check=new Date(Date.UTC(y,m-1,d));
+  if(check.getUTCFullYear()!==y||check.getUTCMonth()+1!==m||check.getUTCDate()!==d){
+   return {text:s,ms:null,invalid:true};
+  }
+  const iso=endOfDay?`${s}T23:59:59.999+08:00`:`${s}T00:00:00.000+08:00`;
+  return {text:s,ms:Date.parse(iso),invalid:false};
+ }
+ const ms=Date.parse(s);
+ if(!Number.isFinite(ms))return {text:s,ms:null,invalid:true};
+ return {text:s,ms,invalid:false};
+}
+
+function resolveAtMs(at){
+ if(at instanceof Date){
+  const ms=at.getTime();
+  return Number.isFinite(ms)?ms:Date.now();
+ }
+ if(typeof at==='number')return Number.isFinite(at)?at:Date.now();
+ if(typeof at==='string'&&at.trim()){
+  const ms=Date.parse(at.trim());
+  if(Number.isFinite(ms))return ms;
+ }
+ return Date.now();
+}
+
+export function isAuthorizedRuleActive(rule,at=Date.now()){
+ if(!rule||typeof rule!=='object')return false;
+ if(rule.validityInvalid)return false;
+ if(rule.validFromMs!=null&&rule.validUntilMs!=null&&rule.validFromMs>rule.validUntilMs)return false;
+ const nowMs=resolveAtMs(at);
+ if(rule.validFromMs!=null&&nowMs<rule.validFromMs)return false;
+ if(rule.validUntilMs!=null&&nowMs>rule.validUntilMs)return false;
+ return true;
+}
+
 export function normalizeAuthorizedSellers(data){
  const rawList=Array.isArray(data)?data:Array.isArray(data?.sellers)?data.sellers:[];
  const rules=[];
@@ -67,6 +108,8 @@ export function normalizeAuthorizedSellers(data){
   const primaryName=sellerNames[0]||sellerUrls[0];
   const id=String(entry.id||`${platform||domains[0]}-${primaryName}`).trim();
   const reason=String(entry.reason||`${platformLabel}平台授权经销商（${primaryName}）`).trim();
+  const fromBound=parseValidityBound(entry.validFrom,false);
+  const untilBound=parseValidityBound(entry.validUntil,true);
   rules.push(Object.freeze({
    id,
    platform,
@@ -77,6 +120,11 @@ export function normalizeAuthorizedSellers(data){
    sellerNames:Object.freeze(sellerNames),
    sellerUrls:Object.freeze(sellerUrls),
    queryExclude:Object.freeze(queryExclude),
+   validFrom:fromBound.text,
+   validUntil:untilBound.text,
+   validFromMs:fromBound.ms,
+   validUntilMs:untilBound.ms,
+   validityInvalid:fromBound.invalid||untilBound.invalid,
    reason,
    note:String(entry.note||'').trim()
   }));
@@ -87,6 +135,10 @@ export function normalizeAuthorizedSellers(data){
 let activeRules=Object.freeze([]);
 
 export function getAuthorizedSellers(){return activeRules;}
+
+export function getActiveAuthorizedSellers(at=Date.now(),rules=activeRules){
+ return Object.freeze((rules||activeRules).filter(rule=>isAuthorizedRuleActive(rule,at)));
+}
 
 export function setAuthorizedSellers(data){
  activeRules=normalizeAuthorizedSellers(data);
@@ -115,10 +167,12 @@ if(typeof process!=='undefined'&&process.versions?.node){
  activeRules=normalizeAuthorizedSellers(JSON.parse(readFileSync(new URL('./'+AUTHORIZED_SELLERS_FILE,import.meta.url),'utf8')));
 }
 
-export function platformExcludedTerms(platformId,domain='',rules=activeRules){
+export function platformExcludedTerms(platformId,domain='',rules=activeRules,at=Date.now()){
+ const list=rules??activeRules;
  const terms=[];
  const p=String(platformId||'').trim().toLowerCase();
- for(const rule of rules||[]){
+ for(const rule of list||[]){
+  if(!isAuthorizedRuleActive(rule,at))continue;
   const matchPlatform=Boolean(p&&rule.platform&&rule.platform===p);
   const matchDomain=Boolean(domain&&rule.domains.some(d=>hostMatches(domain,d)));
   if(matchPlatform||matchDomain){
@@ -138,8 +192,9 @@ function urlMatchesPattern(rawUrl,pattern){
  }catch{return false;}
 }
 
-export function matchAuthorizedSeller(item,plan={},rules=activeRules){
- if(!item||typeof item!=='object'||!(rules||[]).length)return null;
+export function matchAuthorizedSeller(item,plan={},rules=activeRules,at=Date.now()){
+ const list=rules??activeRules;
+ if(!item||typeof item!=='object'||!(list||[]).length)return null;
  const host=safeHost(item.finalUrl||item.url)||String(plan?.domain||'').trim().toLowerCase();
  const platform=String(item.platform||plan?.platform||'').trim().toLowerCase();
  const urlFields=[item.finalUrl,item.url,item.sellerUrl,item.marketEvidence?.sellerUrl].filter(u=>typeof u==='string'&&u.trim());
@@ -166,7 +221,8 @@ export function matchAuthorizedSeller(item,plan={},rules=activeRules){
  const sellerJoined=compact(sellerFields.join(' '));
  const textJoined=compact(textFields.join(' '));
 
- for(const rule of rules){
+ for(const rule of list){
+  if(!isAuthorizedRuleActive(rule,at))continue;
   const directDomain=Boolean(host&&rule.domains.some(d=>hostMatches(host,d)));
   const directPlatform=Boolean(platform&&rule.platform&&platform===rule.platform&&(!host||directDomain));
   const mirrorDomain=Boolean(host&&rule.mirrorDomains.some(d=>hostMatches(host,d)));
@@ -188,12 +244,14 @@ export function matchAuthorizedSeller(item,plan={},rules=activeRules){
    platform:rule.platform,
    platformLabel:rule.platformLabel,
    sellerName:rule.sellerNames[0]||rule.sellerUrls[0],
-   reason:rule.reason
+   reason:rule.reason,
+   ...(rule.validFrom?{validFrom:rule.validFrom}:{}),
+   ...(rule.validUntil?{validUntil:rule.validUntil}:{})
   };
  }
  return null;
 }
 
-export function isAuthorizedSeller(item,plan={},rules=activeRules){
- return Boolean(matchAuthorizedSeller(item,plan,rules));
+export function isAuthorizedSeller(item,plan={},rules=activeRules,at=Date.now()){
+ return Boolean(matchAuthorizedSeller(item,plan,rules,at));
 }

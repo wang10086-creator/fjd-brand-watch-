@@ -46,7 +46,7 @@ export function parseRss(text){
 }
 export async function cloudSearch(plan,{state={},fetcher=fetch,wait,signal,now=Date.now(),totalMs=60000,sourceBudgets={primary:20000,rss:12000,web:15000},acceptListingSeed=false}={}){
  state.searchProviders||={};const providers=state.searchProviders,attempts=[],sourceTrace=[],began=Date.now();let first;
- const query=[plan.domain?'site:'+plan.domain:'',simplifiedQuery(plan)].filter(Boolean).join(' ');
+ const query=[plan.domain?'site:'+plan.domain:'',simplifiedQuery(plan,now)].filter(Boolean).join(' ');
  // A healthy source with recent successful recovery may precede one repeatedly failing.
  const penalty=name=>{const h=healthState(providers,name,plan.domain).global;return now-Date.parse(h.lastFailureAt||'1970-01-01')<15*60000?(h.consecutive||0):0};
  const order=[...sourceNames].sort((a,b)=>Number(cooling(providers,a,plan.domain,now))-Number(cooling(providers,b,plan.domain,now))||penalty(a)-penalty(b));
@@ -57,7 +57,7 @@ export async function cloudSearch(plan,{state={},fetcher=fetch,wait,signal,now=D
   trace.called=true;const health=healthState(providers,name,plan.domain);for(const h of [health.global,health.local])if(h.consecutive){h.lastProbeAt=at;trace.recoveryProbe=true;}
   try{
    const data=await withSourceBudget(async child=>{
-    if(name==='primary')return {...await searchPlan(plan,{fetcher,wait,signal:child,retries:0,acceptListingSeed}),provider:'Tavily 公开索引'};
+    if(name==='primary')return {...await searchPlan(plan,{fetcher,wait,signal:child,retries:0,acceptListingSeed,now}),provider:'Tavily 公开索引'};
     if(name==='web'){const {attempt,...rest}=await publicHtmlSearch(plan,{fetcher,signal:child,query});return {...rest,rawCount:attempt.raw,attempts:[attempt]}}
     const fetchRss=async q=>{
      const url='https://www.bing.com/search?'+new URLSearchParams({q,format:'rss',count:'10'}),r=await fetcher(url,{signal:child,headers:{Accept:'application/rss+xml, application/xml;q=0.9'}});
@@ -66,14 +66,14 @@ export async function cloudSearch(plan,{state={},fetcher=fetch,wait,signal,now=D
     };
     const firstRss=await fetchRss(query);
     if(plan.domain&&plan.terms?.length&&firstRss.results.length&&!firstRss.results.some(r=>inTarget(r.url,plan.domain))){
-     const compactQuery=['site:'+plan.domain,simplifiedQuery({...plan,terms:[],models:[]})].filter(Boolean).join(' ');
+     const compactQuery=['site:'+plan.domain,simplifiedQuery({...plan,terms:[],models:[]},now)].filter(Boolean).join(' ');
      if(compactQuery!==query)return await fetchRss(compactQuery);
     }
     if(!acceptListingSeed&&plan.domain&&firstRss.results.length){
      const rssScoped=firstRss.results.filter(r=>inTarget(r.url,plan.domain));
      const detailScope=detailScopeForDomain(plan.domain);
      if(detailScope&&rssScoped.length&&rssScoped.some(isCatalogOrListingPage)&&!normalizeResults(rssScoped,firstRss.effectivePlan,at).length){
-      const detailQuery=['site:'+detailScope,simplifiedQuery({...plan,terms:[]})].filter(Boolean).join(' ');
+      const detailQuery=['site:'+detailScope,simplifiedQuery({...plan,terms:[]},now)].filter(Boolean).join(' ');
       if(detailQuery!==query)return await fetchRss(detailQuery);
      }
     }

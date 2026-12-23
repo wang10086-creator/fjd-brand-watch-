@@ -2751,7 +2751,9 @@ Full-budget tail & lossless delta hardening: guarded the tail `checkpoint()` in 
   5. Extended downstream Stage 1 deduplication (`cloud/downstream-state.mjs`, `cloud/downstream-table.mjs`) with `byListingIdentity` across external Feishu readback rows, persisted encrypted state (`item.listingIdentity` / `item.lastPayload.url`), pre-cycle historical ledger rows, and same-batch incoming leads.
 - **Verification boundary**: Verified against all 355 live rows in `public-snapshot.json.gz` (7/7 real duplicate clusters caught, 0 false positives), new `scripts/lead-identity-dedup.test.mjs`, existing `scripts/listing-filter.test.mjs`, `scripts/downstream-pipeline.test.mjs`, `scripts/priority.test.mjs` (historic checksum stability), cloud Python tests, and remote CI (`verify.yml`).
 
-
-
-
-
+### Follow-up: Time-bounded authorized dealer rules (`validFrom`/`validUntil`) & 2026 Dingfeng stores (`2026-12-23`)
+- **Change**: Added three 2026-valid authorized dealers to [`authorized-sellers.json`](../authorized-sellers.json): 京东 (`jd-cn`) `鼎峰测绘仪器专营店`, 淘宝 (`taobao`) `鼎峰测绘仪器`, and 天猫 (`tmall`) `鼎峰五金专营店`, each scoped with `validFrom: "2026-01-01"` and `validUntil: "2026-12-31"` while preserving existing undated Hongliang rules (`泓量五金专营店`, `泓量测量工具专营店`).
+- **Validity semantics & fail-closed guard**:
+  1. `authorized-sellers.js` parses date-only `YYYY-MM-DD` bounds inclusively in Asia/Shanghai (`+08:00`: `00:00:00.000+08:00` to `23:59:59.999+08:00`), rejecting invalid calendar dates or inverted windows fail-closed (never silently treating malformed expiry as perpetual).
+  2. Propagated evaluation timestamps through `platformExcludedTerms`, `matchAuthorizedSeller`, `isAuthorizedSeller`, `model.js` (`buildPlans`, `normalizeResults`), `search-engine.js` (`simplifiedQuery`, `searchPlan`), `cloud/search.mjs` (`cloudSearch`), `cloud/market-discovery.mjs` (`marketRows`, `marketBatch` — automatically invalidating the 6h negative `resolved` cache signature on rollover into `2027-01-01 00:00:00+08:00`), and `config-view.js` (displaying active validity windows and separating expired entries as `已不在有效期内（当前不过滤）`).
+- **Verification boundary**: Verified by date-deterministic tests in `scripts/authorized-sellers.test.mjs` (covering `2025-12-31`, `2026-01-01`, `2026-12-23`, `2026-12-31`, `2027-01-01` transitions, cross-platform isolation, cache invalidation, and browser config rendering), full `npm test`, cloud Python unit tests, browser UI check, and remote CI (`verify.yml`).
