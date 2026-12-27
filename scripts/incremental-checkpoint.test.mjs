@@ -1068,4 +1068,116 @@ test('reconstructPreCutoffDraftFromCommit rebuilds verifiable draft from pre-cut
  assert.match(cloudYml,/NODE_OPTIONS:\s*--max-old-space-size=4096/);
 });
 
+test('zombie sealed reportDrafts are pruned in compactVaultForStorage, diffed out of fresh rebaseline delta, and never resurrect on replay',async()=>{
+ const {pruneSealedReportDrafts,compactVaultForStorage,captureCheckpointBaseline,buildIncrementalCheckpoint,applyIncrementalCheckpoint}=await import('../cloud/incremental-checkpoint.mjs');
+ const baseState=await initialState();
+ baseState.rows=[{id:'r1',url:'https://dealer.example/a',title:'FJD A',platform:'dealer',country:'US',status:'pending'}];
+ baseState.monitor.reportPolicy={...REPORT_POLICY,firstDay:'2026-10-22'};
+ const sealedPayload={version:1,day:'2026-12-26',cycle:{id:'c26'},generatedAt:'2026-12-26T01:33:05Z',report:{body:'S'.repeat(50000)},overview:{day:'2026-12-26'},chain:[]};
+ const sealedChecksum=createHash('sha256').update(JSON.stringify(sealedPayload)).digest('hex');
+ baseState.monitor.formalReports={'2026-12-26':{...sealedPayload,checksum:sealedChecksum,status:'published',publishedAt:'2026-12-26T01:35:00Z'}};
+ const activeDraft={version:1,day:'2026-12-27',cycle:{id:'c27',cutoffAt:'2026-12-27T01:20:00Z'},generatedAt:'2026-12-26T22:00:00Z',savedAt:'2026-12-26T22:00:05Z',checkpointSha:'a'.repeat(40),checksum:'b'.repeat(64),report:{body:'A'.repeat(20000)},overview:{day:'2026-12-27'},chain:[]};
+ // Simulate a bloated vault.json still holding sealed 2026-12-26 & externalized 2026-12-25 zombie drafts alongside active 2026-12-27 draft
+ baseState.monitor.reportDrafts={
+  '2026-12-25':{version:1,day:'2026-12-25',report:{body:'Z'.repeat(60000)}},
+  '2026-12-26':{version:1,day:'2026-12-26',report:{body:'Y'.repeat(60000)}},
+  '2026-12-27':activeDraft
+ };
+ const externalDays=new Set(['2026-12-25','2026-12-26']);
+ const vault={version:2,revision:800,state:baseState,delivery:{receipts:{},pages:{},pushes:{}},runtime:{phase:'ready'}};
+
+ // 1. compactVaultForStorage omits sealed/externalized zombie drafts while preserving the active unsealed draft
+ const {state:persistedState,delivery:persistedDelivery}=compactVaultForStorage(vault,externalDays);
+ assert.deepEqual(Object.keys(persistedState.monitor.reportDrafts),['2026-12-27']);
+ assert.ok(!JSON.stringify(persistedState).includes('Z'.repeat(1000)));
+ assert.ok(!JSON.stringify(persistedState).includes('Y'.repeat(1000)));
+
+ // 2. Fresh delta right after rebaseline emits 0 bytes for unchanged activeDraft and omits zombie drafts
+ const baselineView={...vault,state:{...persistedState,monitor:{...persistedState.monitor,formalReports:vault.state.monitor.formalReports}},delivery:persistedDelivery};
+ const baseline=captureCheckpointBaseline(baselineView);
+ const freshDelta=buildIncrementalCheckpoint(vault,{baseline,caller:'rebaseline',includeDrafts:true,externalFormalDays:externalDays});
+ assert.equal(freshDelta.reportDrafts,undefined,'unchanged active draft already in vault.json must take 0 bytes in delta');
+ assert.ok(!JSON.stringify(freshDelta).includes('A'.repeat(1000)));
+ assert.ok(!JSON.stringify(freshDelta).includes('Z'.repeat(1000)));
+
+ // 3. Mid-run includeDrafts:false also takes 0 bytes when vault.json already has the same confirmed draft
+ const midDelta=buildIncrementalCheckpoint(vault,{baseline,caller:'startup',includeDrafts:false,externalFormalDays:externalDays});
+ assert.equal(midDelta.reportDrafts,undefined);
+
+ // 4. Once 2026-12-27 is sealed, buildIncrementalCheckpoint emits removedReportDraftDays and replay prunes it from legacy vault.json
+ vault.revision=801;
+ vault.state.monitor.formalReports['2026-12-27']={version:1,day:'2026-12-27',checksum:'c'.repeat(64),status:'pending'};
+ delete vault.state.monitor.reportDrafts['2026-12-27'];
+ const sealedDelta=buildIncrementalCheckpoint(vault,{baseline,caller:'finalize',includeDrafts:true,externalFormalDays:new Set(['2026-12-25','2026-12-26','2026-12-27'])});
+ assert.deepEqual(sealedDelta.removedReportDraftDays,['2026-12-27']);
+
+ const legacyReload=structuredClone({version:2,revision:800,state:baseState,delivery:{receipts:{},pages:{},pushes:{}}});
+ legacyReload.state.monitor.formalReports['2026-12-25']={version:1,day:'2026-12-25',checksum:'d'.repeat(64),status:'published'};
+ assert.equal(applyIncrementalCheckpoint(legacyReload,sealedDelta).applied,true);
+ assert.deepEqual(Object.keys(legacyReload.state.monitor.reportDrafts||{}),[]);
+
+ // 5. Direct pruneSealedReportDrafts also drops explicitly retired/skipped days
+ const mon={formalReports:{},externalFormalRefs:{},reportDrafts:{'2026-11-16':{day:'2026-11-16'},'2026-12-28':{day:'2026-12-28'}}};
+ const pruned=pruneSealedReportDrafts(mon,{skipDay:d=>d==='2026-11-16'});
+ assert.deepEqual(pruned,['2026-11-16']);
+ assert.deepEqual(Object.keys(mon.reportDrafts),['2026-12-28']);
+});
+
+test('formalTextFeed and publicFeed isolate mutable status/receipt metadata without deep-cloning immutable formalReports payloads',async()=>{
+ const {formalTextFeed}=await import('../cloud/report-critical-path.mjs');
+ const {publicFeed}=await import('../cloud/public-feed.js');
+ const state=await initialState();
+ const sharedBody={cohort:[{key:'k1'}],summary:{total:1}};
+ state.monitor.formalReports={
+  '2026-12-27':{version:1,day:'2026-12-27',checksum:'e'.repeat(64),status:'pending',report:sharedBody,overview:{day:'2026-12-27'},chain:[],receipt:{status:'pending'}}
+ };
+ const textFeed=formalTextFeed(state);
+ const pubFeed=publicFeed(state,{revision:10,refresh:false});
+ assert.equal(textFeed.monitor.formalReports['2026-12-27'].report,sharedBody,'formalTextFeed must share immutable report body reference');
+ assert.equal(pubFeed.monitor.formalReports['2026-12-27'].report,sharedBody,'publicFeed must share immutable report body reference');
+ // Mutating live status/receipt must not leak into previously captured snapshots
+ state.monitor.formalReports['2026-12-27'].status='published';
+ state.monitor.formalReports['2026-12-27'].receipt.status='saved';
+ assert.equal(textFeed.monitor.formalReports['2026-12-27'].status,'pending');
+ assert.equal(textFeed.monitor.formalReports['2026-12-27'].receipt.status,'pending');
+ assert.equal(pubFeed.monitor.formalReports['2026-12-27'].status,'pending');
+ assert.equal(pubFeed.monitor.formalReports['2026-12-27'].receipt.status,'pending');
+});
+
+test('snapshotBytesAsync matches snapshotBytes JSON losslessly and publishWebSnapshot throttles repeat-hit lastSeen/checkedAt/marketEvidence churn',async()=>{
+ const {gunzipSync}=await import('node:zlib');
+ const {snapshotBytes,snapshotBytesAsync,publishWebSnapshot}=await import('../cloud/web-snapshot.mjs');
+ const mock=makeInMemoryGithubFetcher({});
+ const store=createGithubStore({repository:'synthetic/repo',branch:'main',token:'tok',fetcher:mock.fetcher});
+ let pagesBuilds=0;
+ const pagesBuilder=async()=>{pagesBuilds++;};
+ const t0=Date.parse('2026-12-27T02:00:00Z');
+ const baseFeed={
+  version:1,revision:1,updatedAt:'2026-12-27T02:00:00Z',
+  rows:[{id:'r1',url:'https://shop.example/1',title:'FJD AT2',status:'pending',firstSeen:'2026-12-20T00:00:00Z',lastSeen:'2026-12-27T01:00:00Z',checkedAt:'2026-12-27T01:00:00Z',marketEvidence:{at:'2026-12-27T01:00:00Z'}}],
+  receipts:{},
+  monitor:{reportPolicy:REPORT_POLICY,formalReports:{'2026-12-27':{checksum:'f'.repeat(64),status:'published',publishedAt:'2026-12-27T02:00:00Z',report:{big:'R'.repeat(10000)}}},observations:[],reviews:[],runs:[{id:'run1'}],updateChain:[]}
+ };
+ const status={runtime:{phase:'ready'}};
+ const syncJson=JSON.parse(gunzipSync(snapshotBytes(baseFeed,status)).toString('utf8'));
+ const asyncJson=JSON.parse(gunzipSync(await snapshotBytesAsync(baseFeed,status)).toString('utf8'));
+ assert.deepEqual(asyncJson,syncJson,'streaming gzip snapshot must be JSON-identical to synchronous snapshotBytes');
+
+ const r1=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:baseFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0});
+ assert.equal(r1.skipped,false);
+ assert.equal(pagesBuilds,1);
+
+ // Overnight repeat-hit timestamp & marketEvidence churn must stay throttled within 12h
+ const repeatHitFeed=structuredClone(baseFeed);
+ repeatHitFeed.revision=2;repeatHitFeed.updatedAt='2026-12-27T04:00:00Z';
+ repeatHitFeed.rows[0].lastSeen='2026-12-27T04:00:00Z';
+ repeatHitFeed.rows[0].checkedAt='2026-12-27T04:00:00Z';
+ repeatHitFeed.rows[0].marketEvidence={at:'2026-12-27T04:00:00Z',excerpt:'updated'};
+ repeatHitFeed.rows[0].alternateUrls=['https://m.shop.example/1'];
+ const r2=await publishWebSnapshot({repository:'synthetic/repo',token:'tok',feed:repeatHitFeed,status,store,pagesBuilder,minIntervalMs:12*3600*1000,now:()=>t0+2*3600*1000});
+ assert.equal(r2.skipped,true);
+ assert.equal(r2.reason,'throttled-background-churn');
+ assert.equal(pagesBuilds,1);
+});
+
 

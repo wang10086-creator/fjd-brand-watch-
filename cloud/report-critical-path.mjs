@@ -12,5 +12,14 @@ export async function runReportCriticalPath({vault,day,checkpoint,deliver,publis
 }
 // Frozen reports already passed the public projection when built; retain exact
 // checksum bytes, omit the live rows, images and unrelated operational state.
-export function formalTextFeed(state){return {version:1,rows:[],monitor:{version:1,formalReports:structuredClone(state.monitor.formalReports||{})}};}
+// Shallow-copy each immutable formal report (cloning only mutable receipt metadata)
+// to avoid multi-GiB V8 heap spikes across frequent checkpoints.
+export function formalTextFeed(state){
+ const formalReports={};
+ for(const [day,r]of Object.entries(state.monitor?.formalReports||{})){
+  if(!r||typeof r!=='object')continue;
+  formalReports[day]={...r,...(r.receipt?{receipt:structuredClone(r.receipt)}:{})};
+ }
+ return {version:1,rows:[],monitor:{version:1,formalReports}};
+}
 

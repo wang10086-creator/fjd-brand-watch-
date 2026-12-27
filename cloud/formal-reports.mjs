@@ -35,7 +35,7 @@ export function freezeReport(state,day,at){
 }
 function buildReport(state,day,at){
  const m=state.monitor,cycle=cycleForDay(day,m.reportPolicy),cutoff=Math.min(Date.parse(cycle.cutoffAt),Date.parse(at));
- const {formalReports:_omitFormal,...monitorWithoutFormal}=m||{};
+ const {formalReports:_omitFormal,reportDrafts:_omitDrafts,...monitorWithoutFormal}=m||{};
  const safe=publicFeed(structuredClone({...state,monitor:monitorWithoutFormal})),sm=safe.monitor;
  // Use only confirmed saved evidence before the cutoff; original records remain intact.
  const before=e=>Date.parse(e.savedAt||e.at||e.endedAt||e.startedAt)<=cutoff;

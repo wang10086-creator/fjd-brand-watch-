@@ -67,6 +67,7 @@ export function compactRowsForStorage(rows){
 
 // Strip duplicated large alias/termRules arrays from per-item run plans while keeping
 // query identity, target scope, outcome, and traceability intact.
+const cloneVal=v=>v&&typeof v==='object'?structuredClone(v):v;
 export function compactRunItem(item){
  if(!item||typeof item!=='object')return item;
  const out={};
@@ -75,14 +76,17 @@ export function compactRunItem(item){
    const slimPlan={};
    for(const pk of ['id','platform','domain','country','language','query','searchUrl','watchUrl','keywordCombination','keywordCombinationCount'])if(v[pk]!==undefined)slimPlan[pk]=v[pk];
    out.plan=slimPlan;
-  }else out[k]=structuredClone(v);
+  }else out[k]=cloneVal(v);
  }
  return out;
 }
 
 export function compactRunRecord(run){
  if(!run||typeof run!=='object')return run;
- const out=structuredClone(run);
- if(Array.isArray(out.items))out.items=out.items.map(compactRunItem);
+ const out={};
+ for(const [k,v]of Object.entries(run)){
+  if(k==='items'&&Array.isArray(v))out.items=v.map(compactRunItem);
+  else out[k]=cloneVal(v);
+ }
  return out;
 }
