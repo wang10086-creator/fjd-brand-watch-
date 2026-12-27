@@ -52,7 +52,7 @@ import {submitReviewCommand} from './review-command.mjs';
 import {checkpointAndDispatchBaseEvidence} from './base-evidence-dispatch.mjs';
 import {workflowPayload,validatePublicWorkflowPayload} from './workflow-input.mjs';
 import {createWorkflowBridge,workflowTaskIndex} from './workflow-bridge.mjs';
-import {INCREMENTAL_CHECKPOINT_PATH,SNAPSHOT_POINTER_PATH,FORMAL_REPORT_PREFIX,DELTA_REBASELINE_BYTES,formalReportPath,parseFormalReportDay,canonicalDigest,captureCheckpointBaseline,buildIncrementalCheckpoint,sealIncrementalCheckpoint,unsealIncrementalCheckpoint,incrementalDeltaBusinessDigest,sealExternalFormalReport,unsealExternalFormalReport,reconcileFormalReportRefs,compactVaultForStorage,applyIncrementalCheckpoint} from './incremental-checkpoint.mjs';
+import {INCREMENTAL_CHECKPOINT_PATH,SNAPSHOT_POINTER_PATH,FORMAL_REPORT_PREFIX,DELTA_REBASELINE_BYTES,formalReportPath,parseFormalReportDay,canonicalDigest,captureCheckpointBaseline,buildIncrementalCheckpoint,sealIncrementalCheckpoint,unsealIncrementalCheckpoint,incrementalDeltaBusinessDigest,sealExternalFormalReport,unsealExternalFormalReport,reconcileFormalReportRefs,pruneSealedReportDrafts,compactVaultForStorage,applyIncrementalCheckpoint} from './incremental-checkpoint.mjs';
 import {compactRowsForStorage} from './lead-retention.mjs';
 import {createUnconfiguredSnapshotStore} from './snapshot-store.mjs';
 const config=JSON.parse(await readFile(new URL('./config.json',import.meta.url),'utf8'));
@@ -69,7 +69,7 @@ const historyTransport=historyBridge({password,origin:new URL(JSON.parse(await r
 const probeTransport=nativeProbeBridge({password,origin:new URL(JSON.parse(await readFile(new URL('./service-config.json',import.meta.url))).endpoint).origin});
 const snapshotStore=createUnconfiguredSnapshotStore();
 const WEB_SNAPSHOT_BACKGROUND_INTERVAL_MS=12*3600*1000;
-let vault,draftReceipts={},saveBlocked=null,lastConfirmedStatus=null,revision=0,child,checkpointChain=Promise.resolve(),confirmedFormalFeed=null,lastTextSignature=null,textAttempts=new Map(),vaultBaseline=null,lastVaultDigest=null,lastTaskIndexDigest=null,lastPublicDigest=null,lastDeltaBusinessDigest=null,lastDeltaCipherBytes=0,externalFormalDays=new Set();
+let vault,draftReceipts={},saveBlocked=null,lastConfirmedStatus=null,revision=0,child,checkpointChain=Promise.resolve(),confirmedFormalFeed=null,lastTextSignature=null,textAttempts=new Map(),vaultBaseline=null,lastVaultDigest=null,lastTaskIndexDigest=null,lastPublicDigest=null,lastDeltaBusinessDigest=null,lastDeltaCipherBytes=0,externalFormalDays=new Set(),vaultHadStaleDrafts=false;
 const store=createGithubStore({repository:config.repository,branch:config.branch,token:env.GITHUB_TOKEN,deadline:budget.deadline,onDiagnostic:info=>console.warn('GitHub 安全诊断 '+JSON.stringify(info)),onRetry:({stage,status,attempt})=>console.warn(`GitHub ${stage}重试 ${attempt}/4（${status||'网络响应未确认'}），重新核对云端版本`)});
 const github=store.request,file=store.readJSON,put=store.putJSON;
 async function branch(){try{await github('/git/ref/heads/'+config.branch)}catch(e){if(e.status!==404)throw e;const main=await github('/git/ref/heads/main');await github('/git/refs','POST',{ref:'refs/heads/'+config.branch,sha:main.object.sha})}}
@@ -89,7 +89,8 @@ async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false
  if(!imagesOnly)vault.delivery.receipts=Object.fromEntries(Object.entries(vault.delivery.receipts||{}).filter(([id])=>retainedIds.has(id)));
  vault.revision=Math.max(Date.now(),++revision);vault.state.cloudRevision=vault.revision;vault.state.archive={receipts:vault.delivery.receipts||{},publicUrl:config.notionPublicUrl};
  stage='draft-copy';
- const submittedDrafts=skipDraftRefresh?null:{monitor:structuredClone({reportPolicy:vault.state.monitor.reportPolicy,reportDrafts:vault.state.monitor.reportDrafts})};
+ const pendingDrafts=skipDraftRefresh?null:Object.fromEntries(Object.entries(vault.state.monitor.reportDrafts||{}).filter(([day,d])=>d&&!d.savedAt&&!vault.state.monitor.formalReports?.[day]).map(([day,d])=>{const {confirmed:_omitConfirmed,...compact}=d;return [day,compact];}));
+ const submittedDrafts=skipDraftRefresh?null:{monitor:structuredClone({reportPolicy:vault.state.monitor.reportPolicy,reportDrafts:pendingDrafts})};
  const includeDrafts=(!imagesOnly||pageEvidence)&&!skipDraftRefresh;
  const hasDigest=typeof canonicalDigest==='function';
  const entries=[...(vault.state.imagePolicy?[{path:'image-policy.json',value:{id:vault.state.imagePolicy.id,activatedAt:vault.state.imagePolicy.activatedAt,runId:vault.state.imagePolicy.runId,commit:vault.state.imagePolicy.commit,pausedIdentities:vault.state.imagePolicy.blocked.length}}]:[])];
@@ -212,7 +213,7 @@ async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false
 }
 async function publishConfirmedText(){
  if(!confirmedFormalFeed)throw Error('正式快照保存尚未确认');
- const signature=JSON.stringify(confirmedFormalFeed);if(signature===lastTextSignature)return {status:vault.runtime.textExport?.status||'unchanged'};
+ const signature=JSON.stringify(Object.entries(confirmedFormalFeed.monitor?.formalReports||{}).sort(([a],[b])=>a.localeCompare(b)).map(([day,r])=>[day,r?.checksum||null,r?.status||null,r?.publishedAt||null,r?.receipt||null]));if(signature===lastTextSignature)return {status:vault.runtime.textExport?.status||'unchanged'};
  const attempts=textAttempts.get(signature)||0;if(attempts>=2)return {status:'unconfirmed'};
  textAttempts.set(signature,attempts+1);
  try{const result=await publishLightReports({feed:confirmedFormalFeed,store,repository:config.repository,branch:config.branch,archiveReceipts:{},archiveIndexUrl:null,fetcher:(url,options)=>{budget.require('text-read',1000);return fetch(url,{...options,signal:AbortSignal.timeout(Math.max(1,Math.min(20000,budget.remaining())))})}});lastTextSignature=signature;vault.runtime.textExport={status:result.status,at:new Date().toISOString()};console.log('轻量日报公开输入：'+result.status);return result;}
@@ -223,7 +224,7 @@ async function maybeAutoRebaseline(op){
  if(typeof snapshotStore!=='undefined'&&snapshotStore?.configured)return {skipped:true,reason:'snapshot-store'};
  const localMinute=(new Date().getUTCHours()*60+new Date().getUTCMinutes()+480)%1440;
  if(localMinute>=545&&localMinute<590)return {skipped:true,reason:'seal-window'};
- if(!(lastDeltaCipherBytes>DELTA_REBASELINE_BYTES)||!budget.allow(5*60000))return {skipped:true,reason:'below-threshold-or-budget'};
+ if(!(lastDeltaCipherBytes>DELTA_REBASELINE_BYTES||vaultHadStaleDrafts)||!budget.allow(5*60000))return {skipped:true,reason:'below-threshold-or-budget'};
  let stage='prepare',primarySave='not-attempted';
  try{
   stage='delta-seal';
@@ -254,6 +255,7 @@ async function maybeAutoRebaseline(op){
   stage='verify';
   if(typeof store.verifyWrite==='function')await store.verifyWrite(entries,savedRebase.sha);
   for(const day of pendingFormalDays)externalFormalDays.add(day);
+  vaultHadStaleDrafts=false;
   lastVaultDigest=nextVaultDigest;
   vaultBaseline=compactedBaseline;
   lastDeltaBusinessDigest=incrementalDeltaBusinessDigest(freshDelta);
@@ -361,10 +363,16 @@ async function main(){
   }
   reconcileFormalReportRefs(vault.state.monitor.formalReports,vault.state.monitor.externalFormalRefs);
  }
+ const skipDraftDay=day=>deletedReportDays.includes(day)||isSkippedReportDay(day,config.skippedReportRanges||[]);
+ const prunedBaseDrafts=pruneSealedReportDrafts(vault.state.monitor,{externalFormalDays,skipDay:skipDraftDay});
+ if(prunedBaseDrafts.length){
+  vaultHadStaleDrafts=true;
+  console.log('已清理已封版历史草稿残留 '+JSON.stringify({count:prunedBaseDrafts.length,days:prunedBaseDrafts.slice(-10)}));
+ }
  const pendingCommitBackfills=Object.entries(config.preCutoffDraftCommits||{}).filter(([day,sha])=>/^\d{4}-\d{2}-\d{2}$/.test(day)&&/^[a-f0-9]{40}$/.test(sha||'')&&!vault.state.monitor?.formalReports?.[day]&&!deletedReportDays.includes(day)&&!isSkippedReportDay(day,config.skippedReportRanges||[]));
  let preDeltaBase=null;
  if(pendingCommitBackfills.length){
-  const {formalReports:_omitF,...baseMonitor}=vault.state.monitor||{};
+  const {formalReports:_omitF,reportDrafts:_omitD,...baseMonitor}=vault.state.monitor||{};
   preDeltaBase=structuredClone({...vault,state:{...vault.state,monitor:baseMonitor}});
  }
  {
@@ -381,6 +389,7 @@ async function main(){
    revision=Math.max(revision,vault.revision||0);
    lastDeltaBusinessDigest=incrementalDeltaBusinessDigest(delta);
   }
+  pruneSealedReportDrafts(vault.state.monitor,{externalFormalDays,skipDay:skipDraftDay});
  }
  const savedImagePolicy=(await file('image-policy.json'))?.value;
  if(savedImagePolicy&&(savedImagePolicy.id!==vault.state.imagePolicy?.id||savedImagePolicy.activatedAt!==vault.state.imagePolicy?.activatedAt))throw Error('图片资格切换边界与持久台账不一致，停止执行');

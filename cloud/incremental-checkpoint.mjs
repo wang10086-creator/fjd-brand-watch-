@@ -77,10 +77,44 @@ export function reconcileFormalReportRefs(formalReports,refs){
  }
 }
 
+export function pruneSealedReportDrafts(monitor,{externalFormalDays=null,skipDay=null}={}){
+ if(!isPlainObject(monitor)||!isPlainObject(monitor.reportDrafts))return [];
+ const externalSet=externalFormalDays instanceof Set?externalFormalDays:new Set(externalFormalDays||[]);
+ const pruned=[];
+ for(const day of Object.keys(monitor.reportDrafts)){
+  const sealed=Boolean(monitor.formalReports?.[day]||externalSet.has(day)||monitor.externalFormalRefs?.[day]);
+  const retired=typeof skipDay==='function'&&Boolean(skipDay(day));
+  if(sealed||retired){
+   delete monitor.reportDrafts[day];
+   pruned.push(day);
+  }
+ }
+ return pruned;
+}
+
+function activeUnsealedDrafts(monitor,externalSet=new Set()){
+ const out={};
+ if(!isPlainObject(monitor?.reportDrafts))return out;
+ for(const [day,draft]of Object.entries(monitor.reportDrafts)){
+  if(!draft||typeof draft!=='object')continue;
+  if(monitor.formalReports?.[day]||externalSet.has(day)||monitor.externalFormalRefs?.[day])continue;
+  out[day]=draft;
+ }
+ return out;
+}
+
+function confirmedDraftChecksum(draft){
+ if(!draft||typeof draft!=='object')return null;
+ if(draft.savedAt&&draft.checkpointSha&&draft.checksum)return draft.checksum;
+ if(draft.confirmed?.savedAt&&draft.confirmed?.checkpointSha&&draft.confirmed?.checksum)return draft.confirmed.checksum;
+ return null;
+}
+
 // Build a slim, lossless vault payload for full vault.json persistence:
 // strips omitted delivery projections, compacts irrelevant rows and duplicated
-// run-plan arrays, and omits formalReports already stored in formal-reports/*.json
-// while preserving their terminal status/receipt metadata in externalFormalRefs.
+// run-plan arrays, omits formalReports already stored in formal-reports/*.json
+// while preserving their terminal status/receipt metadata in externalFormalRefs,
+// and drops sealed/externalized zombie reportDrafts.
 export function compactVaultForStorage(vault,externalFormalDays=null){
  const externalSet=externalFormalDays instanceof Set?externalFormalDays:new Set(externalFormalDays||[]);
  const persistedDelivery={...(vault?.delivery||{})};
@@ -91,10 +125,12 @@ export function compactVaultForStorage(vault,externalFormalDays=null){
  for(const [day,report]of Object.entries(monitor.formalReports||{})){
   if(!externalSet.has(day))retainedFormal[day]=report;
  }
+ const retainedDrafts=activeUnsealedDrafts(monitor,externalSet);
  const persistedMonitor={
   ...monitor,
   runs:(monitor.runs||[]).map(compactRunRecord),
   formalReports:retainedFormal,
+  ...(monitor.reportDrafts!==undefined?{reportDrafts:retainedDrafts}:{}),
   ...(externalSet.size?{externalFormalRefs:formalReportRefs(monitor.formalReports)}:{})
  };
  const persistedState={
@@ -181,6 +217,14 @@ export function captureCheckpointBaseline(vault){
   }
  }
 
+ const baseActiveDrafts=activeUnsealedDrafts(monitor,new Set(Object.keys(monitor.externalFormalRefs||{})));
+ const reportDraftDigests=digestPlainMap(baseActiveDrafts);
+ const confirmedDraftChecksums=new Map();
+ for(const [day,draft]of Object.entries(baseActiveDrafts)){
+  const csum=confirmedDraftChecksum(draft);
+  if(csum)confirmedDraftChecksums.set(day,csum);
+ }
+
  return {
   baseRevision:vault?.revision||0,
   rows,
@@ -192,6 +236,8 @@ export function captureCheckpointBaseline(vault){
   runSignatures:new Map((monitor.runs||[]).map(r=>[r?.id,canonicalDigest(compactRunRecord(r))]).filter(([id])=>Boolean(id))),
   formalReportChecksums,
   formalReportRefDigests,
+  reportDraftDigests,
+  confirmedDraftChecksums,
   coverageScopeDigests,
   coverageScopeAtDigest:monitor.coverageScopeAt!==undefined?canonicalDigest(monitor.coverageScopeAt):null,
   cursorScalars,
@@ -310,23 +356,39 @@ export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',s
   }
  }
 
- // Persist full active drafts on draft-capable checkpoints, and always preserve
- // already-confirmed pre-cutoff drafts for unsealed days so mid-run incremental
- // checkpoints (e.g. startup/scan-batch) never wipe a confirmed draft on crash.
+ // Persist changed unsealed active drafts on draft-capable checkpoints, and always
+ // preserve confirmed pre-cutoff drafts not yet in vault.json across mid-run
+ // checkpoints while dropping sealed/externalized zombie drafts.
+ const currentActiveDrafts=activeUnsealedDrafts(monitor,externalSet);
+ const removedReportDraftDays=[];
+ if(baseline?.reportDraftDigests){
+  for(const day of baseline.reportDraftDigests.keys()){
+   if(!Object.hasOwn(currentActiveDrafts,day))removedReportDraftDays.push(day);
+  }
+ }
  let reportDrafts=null;
- if(monitor.reportDrafts&&Object.keys(monitor.reportDrafts).length){
+ if(Object.keys(currentActiveDrafts).length){
   if(includeDrafts){
-   reportDrafts=structuredClone(monitor.reportDrafts);
+   const changed={};
+   for(const [day,d]of Object.entries(currentActiveDrafts)){
+    if(!baseline?.reportDraftDigests||baseline.reportDraftDigests.get(day)!==canonicalDigest(d)){
+     changed[day]=structuredClone(d);
+    }
+   }
+   if(Object.keys(changed).length)reportDrafts=changed;
   }else{
    const preserved={};
-   for(const [day,d]of Object.entries(monitor.reportDrafts)){
-    if(monitor.formalReports?.[day])continue;
+   for(const [day,d]of Object.entries(currentActiveDrafts)){
+    let candidate=null;
     if(d?.savedAt&&d?.checkpointSha){
      const {confirmed:_omitConfirmed,...compact}=d;
-     preserved[day]=structuredClone(compact);
+     candidate=compact;
     }else if(d?.confirmed?.savedAt&&d?.confirmed?.checkpointSha){
-     preserved[day]=structuredClone(d.confirmed);
+     candidate=d.confirmed;
     }
+    if(!candidate)continue;
+    if(baseline?.confirmedDraftChecksums?.get(day)===candidate.checksum)continue;
+    preserved[day]=structuredClone(candidate);
    }
    if(Object.keys(preserved).length)reportDrafts=preserved;
   }
@@ -422,6 +484,7 @@ export function buildIncrementalCheckpoint(vault,{baseline=null,caller='other',s
   ...(coverageScopeAtChanged?{coverageScopeAt:structuredClone(monitor.coverageScopeAt)}:{}),
   ...(monitor.reportPolicy?{reportPolicy:structuredClone(monitor.reportPolicy)}:{}),
   ...(reportDrafts?{reportDrafts}:{}),
+  ...(removedReportDraftDays.length?{removedReportDraftDays}:{}),
   ...(Object.keys(newFormalReports).length?{newFormalReports}:{}),
   formalReportRefs:changedFormalRefs
  };
@@ -539,6 +602,9 @@ export function applyIncrementalCheckpoint(vault,delta){
  if(delta.reportDrafts){
   monitor.reportDrafts={...(monitor.reportDrafts||{}),...structuredClone(delta.reportDrafts)};
  }
+ if(Array.isArray(delta.removedReportDraftDays)&&monitor.reportDrafts){
+  for(const day of delta.removedReportDraftDays)delete monitor.reportDrafts[day];
+ }
  if(delta.newFormalReports){
   monitor.formalReports||={};
   for(const [day,report]of Object.entries(delta.newFormalReports)){
@@ -555,6 +621,7 @@ export function applyIncrementalCheckpoint(vault,delta){
 
  // Reconcile formalReport status/receipt metadata without touching sealed payload checksums.
  reconcileFormalReportRefs(monitor.formalReports,delta.formalReportRefs);
+ pruneSealedReportDrafts(monitor);
 
  vault.delivery||={receipts:{},pages:{},pushes:{}};
  for(const [key,value]of Object.entries(delta.deliveryReceipts||{})){
