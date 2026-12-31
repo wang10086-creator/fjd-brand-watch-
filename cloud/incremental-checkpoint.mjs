@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {canonical} from '../model.js';
+import {ensureTavilyStats} from '../site-stats.js';
 import {seal,unseal} from './crypto.js';
 import {compactLeadForStorage,compactRowsForStorage,compactRunRecord} from './lead-retention.mjs';
 
@@ -574,6 +575,10 @@ export function applyIncrementalCheckpoint(vault,delta){
   if(!CURSOR_MAP_FIELDS.has(field)||!Array.isArray(removed)||!isPlainObject(vault.state[field]))continue;
   for(const k of removed)delete vault.state[field][k];
  }
+
+ // Legacy site rows predate the per-provider failure streak. Restore defaults
+ // after both map updates and deletions, without changing the recorded delta.
+ for(const row of Object.values(vault.state.siteStats||{}))if(isPlainObject(row))ensureTavilyStats(row);
 
  // Merge row deltas by canonical stable key without dropping untouched leads.
  const rowMap=new Map();

@@ -32,19 +32,33 @@ export function searchState(i){
 }
 const fresh=()=>({lastAttemptAt:null,lastIndexConfirmedAt:null,lastCleanSuccessAt:null,lastTavilyAt:null,
  lastTavilyCycleDay:null,lastContinuationCycleDay:null,consecutiveIndexFailures:0,consecutiveDetailFailures:0,
- detailQuarantineUntil:0,lastDetailProbeAt:null});
+ detailQuarantineUntil:0,lastDetailProbeAt:null,consecutiveTavilyFailures:0,tavilyBackoffUntil:0});
+export function ensureTavilyStats(row){
+ row.consecutiveTavilyFailures??=0;
+ row.tavilyBackoffUntil??=0;
+ return row;
+}
 export function recordSite(state,i,day){
  if(i.plan?.watchUrl||noRequestItem(i)||!time(i.at)||!['成功','失败','待续查'].includes(i.status))return;
- const row=(state.siteStats||={})[keyOf(i)]??=fresh();
+ const row=ensureTavilyStats((state.siteStats||={})[keyOf(i)]??=fresh());
  const n=time(i.at);
  if(n<time(row.lastAttemptAt))return;
  row.lastAttemptAt=i.at;
- if(indexConfirmed(i)){row.lastIndexConfirmedAt=i.at;row.consecutiveIndexFailures=0;}
+ const ok=indexConfirmed(i);
+ if(ok){row.lastIndexConfirmedAt=i.at;row.consecutiveIndexFailures=0;}
  else if(!detailOnly(i)&&i.status==='失败') row.consecutiveIndexFailures=(row.consecutiveIndexFailures||0)+1;
  if(i.status==='成功')row.lastCleanSuccessAt=i.at;
  if(i.plan?.continuationKey||i.provider==='电商详情续查')row.lastContinuationCycleDay=day;
- if(traces(i).some(t=>t.source==='primary'&&t.called)||(!traces(i).length&&/Tavily/.test(i.provider||''))){
+ const called=traces(i).some(t=>t.source==='primary'&&t.called);
+ if(called||(!traces(i).length&&/Tavily/.test(i.provider||''))){
   row.lastTavilyAt=i.at;row.lastTavilyCycleDay=day;
+ }
+ // Only observed primary requests affect the probe schedule. A free-only
+ // search or a legacy provider label cannot consume or clear a probe.
+ if(called){
+  row.consecutiveTavilyFailures=ok?0:row.consecutiveTavilyFailures+1;
+  const failures=row.consecutiveTavilyFailures;
+  row.tavilyBackoffUntil=failures<3?0:n+(failures===3?7:14)*86400000;
  }
 }
 // Private runs have the most precise request evidence. Fill only missing
@@ -84,7 +98,7 @@ export function initSiteStats(state,plans){
   for(const [i,day] of items)recordSite(state,i,day);
  }
  const keys=new Set(plans.map(keyOf));
- for(const key of keys)state.siteStats[key]??=fresh();
+ for(const key of keys)ensureTavilyStats(state.siteStats[key]??=fresh());
  return state.siteStats;
 }
 const ratio=(n,total)=>total?Number((n/total).toFixed(6)):0;

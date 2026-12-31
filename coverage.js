@@ -101,17 +101,18 @@ export function runnableBatch(stage,eligible,free){
 }
 
 // Rank the remaining sites before slicing the batch. Never use lastAttemptAt here.
-export function tavilyPool(candidates,stats,day,slots){
+export function tavilyPool(candidates,stats,day,slots,now=Date.now()){
  if(!(slots>0))return new Set();
  const keys=[...new Set(candidates.filter(p=>!p.watchUrl&&!p.historicalEntry&&!p.continuationKey).map(siteKey))]
-  .filter(k=>stats[k]?.lastTavilyCycleDay!==day);
+  .filter(k=>stats[k]?.lastTavilyCycleDay!==day&&!(stats[k]?.tavilyBackoffUntil>now));
  const date=v=>typeof v==='number'?v:Date.parse(v)||0;
- const known=r=>Number(!!(r.lastIndexConfirmedAt&&r.lastTavilyAt));
+ // After a first chance, rank by the last actual allocation even if it failed.
+ const neverTried=r=>!r.lastTavilyAt&&!r.lastIndexConfirmedAt;
  keys.sort((a,b)=>{
   const x=stats[a]||{},y=stats[b]||{};
-  return known(x)-known(y)||date(x.lastIndexConfirmedAt)-date(y.lastIndexConfirmedAt)||
-    date(x.lastTavilyAt)-date(y.lastTavilyAt)||(y.consecutiveIndexFailures||0)-(x.consecutiveIndexFailures||0)||
-    (a<b?-1:a>b?1:0);
+  return Number(neverTried(y))-Number(neverTried(x))||date(x.lastTavilyAt)-date(y.lastTavilyAt)||
+    date(x.lastIndexConfirmedAt)-date(y.lastIndexConfirmedAt)||
+    (y.consecutiveIndexFailures||0)-(x.consecutiveIndexFailures||0)||a.localeCompare(b);
  });
  return new Set(keys.slice(0,slots));
 }

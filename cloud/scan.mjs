@@ -11,7 +11,7 @@ export {applyReviews} from './review-reconciliation.js';
 import {planReviewBatch} from './review-reconciliation.js';
 import {aliasTerritories} from '../territory.js';
 import {selectContinuations,expandMarket} from './detail-queue.mjs';
-import {initSiteStats,recordSite} from '../site-stats.js';
+import {initSiteStats,recordSite,ensureTavilyStats} from '../site-stats.js';
 import {coverageQueue,siteCoverage,stageQueue,siteKey,tavilyPool,repeatSlots,runnableBatch} from '../coverage.js';
 import {cooling} from './search-health.mjs';
 import {cloudSearch} from './search.mjs';
@@ -53,7 +53,11 @@ export function mergeState(current,incoming){
  out.monitor.formalReports=structuredClone(current.monitor.formalReports||{});out.monitor.reportDrafts=structuredClone(current.monitor.reportDrafts||{});out.monitor.reportPolicy=current.monitor.reportPolicy;
  out.archive={...out.archive,receipts:{...incoming.archive?.receipts,...current.archive?.receipts}};
  const scope=s=>JSON.stringify([s.config?.regions,s.config?.platforms,s.config?.intent,s.config?.models,s.config?.exclude,s.config?.platformTerritory,s.config?.broad,s.selectedBrandIds,s.customAliases]);
- const unchanged=scope(current)===scope(incoming);out.imagePolicy=structuredClone(current.imagePolicy);if(current.imagePolicy){const originals=new Map(current.rows.map(r=>[canonical(r.url),r]));for(const r of out.rows){const old=originals.get(canonical(r.url));if(old&&!imageEligible(current,old))for(const k of ['imageEvidence','trademarkImageMatch','productImageMatch','imageAnalysis']){if(old[k]===undefined)delete r[k];else r[k]=structuredClone(old[k]);}}}out.urlCheckQueue=current.urlCheckQueue;out.urlCheckSummary=current.urlCheckSummary;for(const k of ['siteStats','searchQuota','searchChain','continuationCursor','searchCooldownUntil'])out[k]=current[k];out.searchProviders=current.searchProviders;out.queryRotation=current.queryRotation;out.marketDiscovery=current.marketDiscovery;out.marketHistory=current.marketHistory;out.deviceId='fjd-cloud';out.cursor=unchanged?current.cursor||0:0;out.completed=unchanged?current.completed||[]:[];out.siteCursors=unchanged?current.siteCursors||{}:{};return out;
+ const unchanged=scope(current)===scope(incoming);out.imagePolicy=structuredClone(current.imagePolicy);if(current.imagePolicy){const originals=new Map(current.rows.map(r=>[canonical(r.url),r]));for(const r of out.rows){const old=originals.get(canonical(r.url));if(old&&!imageEligible(current,old))for(const k of ['imageEvidence','trademarkImageMatch','productImageMatch','imageAnalysis']){if(old[k]===undefined)delete r[k];else r[k]=structuredClone(old[k]);}}}out.urlCheckQueue=current.urlCheckQueue;out.urlCheckSummary=current.urlCheckSummary;
+ // A workspace import cannot supply or reset the server's quota history.
+ out.siteStats=structuredClone(current.siteStats);
+ for(const row of Object.values(out.siteStats||{}))if(row&&typeof row==='object')ensureTavilyStats(row);
+ for(const k of ['searchQuota','searchChain','continuationCursor','searchCooldownUntil'])out[k]=current[k];out.searchProviders=current.searchProviders;out.queryRotation=current.queryRotation;out.marketDiscovery=current.marketDiscovery;out.marketHistory=current.marketHistory;out.deviceId='fjd-cloud';out.cursor=unchanged?current.cursor||0:0;out.completed=unchanged?current.completed||[]:[];out.siteCursors=unchanged?current.siteCursors||{}:{};return out;
 }
 export async function scan(state,{trigger='manual',site=null,watchOnly=false,now=()=>new Date().toISOString(),fetcher=fetch,wait=pacedWait,checkpoint=async()=>{},onSite=()=>{},budget:queryBudget=null,maxDurationMs=10*60000,clock=Date.now,siteUrl='',imageVerifier=firstImagePass,marketProcessor=null,discoveryPlans=null,checkpointInterval=5,tavily}={}){
  const scheduledAt=now(),cycle=state.monitor.reportPolicy&&trigger==='schedule'?cycleAt(scheduledAt,state.monitor.reportPolicy):null;
@@ -73,9 +77,10 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
  const health=state.searchProviders??={};
  const free=p=>['rss','web'].some(n=>!cooling(health,n,p.domain,clock()));
  const available=p=>free(p)||
-   (remaining>0&&state.siteStats[siteKey(p)]?.lastTavilyCycleDay!==reportDay&&!cooling(health,'primary',p.domain,clock()));
+   (remaining>0&&state.siteStats[siteKey(p)]?.lastTavilyCycleDay!==reportDay&&
+    !(state.siteStats[siteKey(p)]?.tavilyBackoffUntil>clock())&&!cooling(health,'primary',p.domain,clock()));
  const stage=scheduled?stageQueue(plans,state,reportDay,{limit:slots,now:clock(),excluded:[...historical,...continuations],ready,available}):null;
- const pool=choices=>tavilyPool(choices.filter(p=>!cooling(health,'primary',p.domain,clock())),state.siteStats,reportDay,remaining);
+ const pool=choices=>tavilyPool(choices.filter(p=>!cooling(health,'primary',p.domain,clock())),state.siteStats,reportDay,remaining,clock());
  const selected=stage&&tavily?pool(stage.candidates):null;
  if(selected)stage.batch=runnableBatch(stage,selected,free);
  let queue;

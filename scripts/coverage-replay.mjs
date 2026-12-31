@@ -1,4 +1,4 @@
-// node scripts/coverage-replay.mjs <baseline checkout>
+// node scripts/coverage-replay.mjs <baseline checkout> [pre-remediation 9c388c checkout]
 // Synthetic queue-level replay. The HTTP results and elapsed times are fixtures,
 // not measurements of production searches, dispatches or successful deliveries.
 import assert from 'node:assert/strict';
@@ -10,6 +10,7 @@ import {initSiteStats,recordSite,indexConfirmed} from '../site-stats.js';
 import {runScheduledBatches,maybeDispatchChain} from '../cloud/chain-dispatch.mjs';
 import {unattemptedCount} from '../cloud/automation.mjs';
 import {createRunBudget} from '../cloud/run-budget.mjs';
+import {failureReplay,assertFairRotation} from './coverage-failure-replay.mjs';
 
 globalThis.fetch=async()=>{throw Error('Network disabled during replay')};
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -104,7 +105,7 @@ async function replay(impl,{days,cron,phase=false}){
           assert.ok(batch.length<=60);
           if(!batch.length)return {attempted:0,cycleComplete:true};
           // Select across all remaining candidates; never sort a batch by eligibility.
-          const pool=upgraded?tavilyPool(stage.candidates,state.siteStats,day,await quota.remaining()):null;
+          const pool=upgraded?tavilyPool(stage.candidates,state.siteStats,day,await quota.remaining(),now):null;
           const run={reportDay:day,trigger:'schedule',startedAt:iso(now),attempted:0,items:[]};
           for(const p of batch){
             const k=siteKey(p), sourceTrace=[];
@@ -218,4 +219,18 @@ for(const [name,config] of Object.entries({
   results.scenarios[name]={baseline:await replay(baseline,config),candidate:await replay(candidate,config)};
 }
 results.phaseFixture='Full first pass only, no free confirmations. Baseline gets seven 30-minute spaced cron starts; candidate gets one and must relay.';
+// Replay the exact same 414-site sequence against both versions, varying
+// only the pool and the recorded outcome of a primary request.
+const previous=process.argv[3]&&{
+  tavilyPool:(await load(process.argv[3],'coverage.js')).tavilyPool,
+  recordSite:(await load(process.argv[3],'site-stats.js')).recordSite
+};
+results.faultFixture='30 full daily passes at 32 primary slots/day. The first N lexically sorted site keys always fail primary scope checks. No free fallback confirms. Late = days 15 through 30 inclusive.';
+results.faults={};
+for(const n of [15,35]){
+  const group=results.faults[n]={};
+  if(previous)group.before=failureReplay(candidate.plans,n,previous);
+  group.candidate=failureReplay(candidate.plans,n,{tavilyPool,recordSite});
+  assertFairRotation(group.candidate);
+}
 console.log(JSON.stringify(results,null,2));
