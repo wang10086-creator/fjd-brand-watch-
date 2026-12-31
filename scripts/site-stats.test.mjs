@@ -103,3 +103,40 @@ test('04 scheduled no-request leaves saved cursor intact and pending counts do n
  assert.equal(run.pending,1);assert.equal(run.success,0);assert.equal(run.attempted,run.success+run.failed+run.pending);
  assert.ok(Object.values(s.siteStats).some(r=>r.lastIndexConfirmedAt&&!r.lastCleanSuccessAt));
 });
+
+test('AC-19 reports only the two confirmed query aliases while keeping the original five-term plan',async()=>{
+ const state=await initialState();
+ const terms=['FJDynamics','FJ Dynamics','丰疆智能','FJD Trion','Other Brand'];
+ Object.assign(state,{selectedBrandIds:[],customAliases:terms,rows:[],includeWatch:false});
+ state.config={...state.config,regions:['US'],platforms:['amazon']};
+ state.monitor.reportPolicy=REPORT_POLICY;
+ let sent;
+ const run=await scan(state,{
+  trigger:'schedule',budget:1,clock:()=>now,now:()=>new Date(now).toISOString(),
+  wait:async()=>{},imageVerifier:async()=>{},
+  marketProcessor:{expand:async results=>({results,discovery:{applied:false}})},
+  tavily:{remaining:async()=>1,summary:()=>({remaining:1}),search:(url,options,send)=>send(url,options)},
+  fetcher:async(url,options)=>{
+   assert.equal(url,'https://api.tavily.com/search');
+   sent=JSON.parse(options.body).query;
+   return {ok:true,json:async()=>({results:[]})};
+  }
+ });
+ const [i]=run.items;
+ assert.equal(run.success,1);
+ assert.deepEqual(i.plan.aliases,terms);
+ assert.equal(i.query,i.plan.query);
+ assert.ok(terms.every(a=>i.query.includes('"'+a+'"')));
+ assert.deepEqual(terms.filter(a=>sent.includes('"'+a+'"')),terms.slice(0,2));
+ assert.deepEqual(i.queriedAliases,terms.slice(0,2));
+ assert.equal(siteCoverage(await configure(state),state.monitor,day,{...state,now}).rollingMetrics.combinations.distinctConfirmedAliases,2);
+});
+test('AC-19 long-unattempted is strictly beyond 48h including millisecond precision and missing evidence',()=>{
+ const scope=plans.slice(0,6);
+ const ages=[47*3600000,48*3600000,48*3600000+1,49*3600000,75*3600000,null];
+ const siteStats=Object.fromEntries(scope.map((p,i)=>[siteKey(p),{
+  lastAttemptAt:ages[i]===null?null:new Date(now-ages[i]).toISOString()
+ }]));
+ const c=siteCoverage(scope,{runs:[]},day,{siteStats,now});
+ assert.deepEqual(c.rollingMetrics.longUnattempted,scope.slice(2).map(siteKey));
+});

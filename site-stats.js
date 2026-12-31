@@ -149,7 +149,8 @@ export function projectCoverage(cov,monitor,{siteStats={},quota,now=Date.now()}=
   s.daysSinceAttempt=age(stat.lastAttemptAt||(entry&&s.at));
   s.daysSinceIndex=age(stat.lastIndexConfirmedAt);s.daysSinceSuccess=age(stat.lastCleanSuccessAt||(entry&&s.lastSuccessAt));
   s.indexFailures=stat.consecutiveIndexFailures||0;s.detailFailures=stat.consecutiveDetailFailures||0;
-  if(s.daysSinceAttempt===null||s.daysSinceAttempt>=3)longUnattempted.push(s.key);
+  const attemptAt=time(stat.lastAttemptAt||(entry&&s.at));
+  if(!attemptAt||now-attemptAt>48*3600000)longUnattempted.push(s.key);
   if(s.daysSinceIndex===null||s.daysSinceIndex>=30)longUnconfirmed.push(s.key);
   if(s.daysSinceSuccess===null||s.daysSinceSuccess>=30)longUnsuccessful.push(s.key);
   if(!s.searchState)s.searchState=deferred.has(s.key)?'deferred_no_request':'unattempted';

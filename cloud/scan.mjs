@@ -59,6 +59,16 @@ export function mergeState(current,incoming){
  for(const row of Object.values(out.siteStats||{}))if(row&&typeof row==='object')ensureTavilyStats(row);
  for(const k of ['searchQuota','searchChain','continuationCursor','searchCooldownUntil'])out[k]=current[k];out.searchProviders=current.searchProviders;out.queryRotation=current.queryRotation;out.marketDiscovery=current.marketDiscovery;out.marketHistory=current.marketHistory;out.deviceId='fjd-cloud';out.cursor=unchanged?current.cursor||0:0;out.completed=unchanged?current.completed||[]:[];out.siteCursors=unchanged?current.siteCursors||{}:{};return out;
 }
+// The historical plan carries the entire keyword group. Only the successful
+// provider's query is evidence of which aliases were actually checked.
+function confirmedAliases(plan,data){
+ const query=data.attempts?.findLast(a=>a.status==='成功'&&a.query)?.query||data.effectivePlan?.query||'';
+ const terms=new Set();
+ for(const [,negative,term] of query.matchAll(/(-?)"([^"]+)"/g)){
+  if(!negative)terms.add(term.trim().toLowerCase());
+ }
+ return (plan.aliases||[]).filter(a=>terms.has(a.trim().toLowerCase()));
+}
 export async function scan(state,{trigger='manual',site=null,watchOnly=false,now=()=>new Date().toISOString(),fetcher=fetch,wait=pacedWait,checkpoint=async()=>{},onSite=()=>{},budget:queryBudget=null,maxDurationMs=10*60000,clock=Date.now,siteUrl='',imageVerifier=firstImagePass,marketProcessor=null,discoveryPlans=null,checkpointInterval=5,tavily}={}){
  const scheduledAt=now(),cycle=state.monitor.reportPolicy&&trigger==='schedule'?cycleAt(scheduledAt,state.monitor.reportPolicy):null;
  if(cycle&&(!cycle.active||state.monitor.formalReports?.[cycle.day]))return {attempted:0,success:0,failed:0,added:0,skipped:true};
@@ -107,7 +117,9 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
    else{h.success++;state.lastSuccess=at;}
    errors=0;
    if(p.watchUrl){recordCheck(state.monitor,{url:p.watchUrl,at,reportDay:h.reportDay,runId:h.id,result:rows.length?'indexed':expanded.discovery.applied&&!expanded.discovery.complete?'error':'not-found',query:p.query,searchUrl:p.searchUrl});state.watchCursor=(state.watchCursor||0)+1;}else if(!expanded.discovery.applied||expanded.discovery.complete)state.completed=[...new Set([...(state.completed||[]),p.id])];if(site){state.siteCursors||={};state.siteCursors[key]=plans.filter(x=>x.platform===site.platform&&(x.domain||'')===(site.domain||'')).findIndex(x=>x.id===p.id)+1;}
-   h.items.push({at,reportDay:activityDay(state.monitor,at,h.reportDay),domain:p.domain||'',platform:p.platform,country:p.country,language:p.language,query:p.query,searchUrl:p.searchUrl,plan:p,provider:data.provider,status:expanded.discovery.applied&&!expanded.discovery.complete?'待续查':'成功',message:`索引返回 ${rawCount} 条，核验保留 ${rows.length} 条${expanded.discovery.applied?'；待续查 '+expanded.discovery.pending.length+' 条':''}`,detailVerified:(expanded.discovery.confirmedDetails||0)>0,marketDiscovery:{applied:expanded.discovery.applied,requests:expanded.discovery.requests||0,pendingCount:expanded.discovery.pending?.length||0,complete:expanded.discovery.complete},sourceTrace:data.sourceTrace,outcome:expanded.discovery.applied&&!expanded.discovery.complete?'pending':continuing||p.historicalEntry?(rows.length?'hit':'zero'):data.outcome,keywordCombination:p.keywordCombination,keywordCombinationCount:p.keywordCombinationCount,attempts:data.attempts,durationMs:Date.now()-start,rawCount,retainedCount:rows.length,resultDomains:[...new Set(rows.map(r=>new URL(r.url).hostname))]});
+   h.items.push({at,reportDay:activityDay(state.monitor,at,h.reportDay),domain:p.domain||'',platform:p.platform,country:p.country,language:p.language,query:p.query,searchUrl:p.searchUrl,plan:p,provider:data.provider,
+    ...(!continuing&&!p.historicalEntry&&!p.watchUrl?{queriedAliases:confirmedAliases(p,data)}:{}),
+    status:expanded.discovery.applied&&!expanded.discovery.complete?'待续查':'成功',message:`索引返回 ${rawCount} 条，核验保留 ${rows.length} 条${expanded.discovery.applied?'；待续查 '+expanded.discovery.pending.length+' 条':''}`,detailVerified:(expanded.discovery.confirmedDetails||0)>0,marketDiscovery:{applied:expanded.discovery.applied,requests:expanded.discovery.requests||0,pendingCount:expanded.discovery.pending?.length||0,complete:expanded.discovery.complete},sourceTrace:data.sourceTrace,outcome:expanded.discovery.applied&&!expanded.discovery.complete?'pending':continuing||p.historicalEntry?(rows.length?'hit':'zero'):data.outcome,keywordCombination:p.keywordCombination,keywordCombinationCount:p.keywordCombinationCount,attempts:data.attempts,durationMs:Date.now()-start,rawCount,retainedCount:rows.length,resultDomains:[...new Set(rows.map(r=>new URL(r.url).hostname))]});
   }catch(e){
    // Quota and provider skips are not searches. Leave the combination open.
    if(e.noRequest){
@@ -124,7 +136,6 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
    const item=h.items.at(-1);
    if(tavily)state.searchQuota=tavily.summary();
    if(!deferred&&item?.plan===p){
-    if(!p.continuationKey&&!p.historicalEntry&&!p.watchUrl)item.queriedAliases=(p.aliases||[]).filter(a=>(item.query||'').toLowerCase().includes('"'+a.toLowerCase()+'"'));
     if(stage&&!stage.first&&!p.continuationKey&&!p.historicalEntry&&!p.watchUrl)item.retry=true;
     recordSite(state,item,reportDay);
    }
