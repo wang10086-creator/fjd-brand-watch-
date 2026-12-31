@@ -34,6 +34,11 @@ export function coverageQueue(plans,monitor,day,{limit=60,cursor=0,now=Date.now(
 // Older compact records may retain the provider but omit its plan flags.
 export const auxiliaryItem=i=>!!(i.plan?.continuationKey||i.plan?.historicalEntry||
  i.provider==='电商详情续查'||i.provider==='历史电商入口详情核验');
+// Detail and history checks share the repeat budget. Very small scopes
+// would otherwise always round down to zero and starve auxiliary checks.
+export function auxiliarySlots(state,day,budget){
+ return Object.keys(state.siteStats||{}).length>=19?Math.min(budget,repeatSlots(state,day)):budget;
+}
 export function repeatSlots(state,day){
  const keys=Object.keys(state.siteStats||{});
  const seen=new Set();let used=0;

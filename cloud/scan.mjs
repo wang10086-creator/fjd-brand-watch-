@@ -12,7 +12,7 @@ import {planReviewBatch} from './review-reconciliation.js';
 import {aliasTerritories} from '../territory.js';
 import {selectContinuations,expandMarket} from './detail-queue.mjs';
 import {initSiteStats,recordSite,ensureTavilyStats} from '../site-stats.js';
-import {coverageQueue,siteCoverage,stageQueue,siteKey,tavilyPool,repeatSlots,runnableBatch} from '../coverage.js';
+import {coverageQueue,siteCoverage,stageQueue,siteKey,tavilyPool,auxiliarySlots,runnableBatch} from '../coverage.js';
 import {cooling} from './search-health.mjs';
 import {cloudSearch} from './search.mjs';
 import {readFile} from 'node:fs/promises';
@@ -78,7 +78,7 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
  const count=site?0:watchOnly?Math.min(budget,pinned.length):state.includeWatch===false?0:Math.min(2,pinned.length,budget),watched=Array.from({length:count},(_,i)=>{const r=pinned[((state.watchCursor||0)+i)%pinned.length],query='"'+r.url.replaceAll('"','')+'"';return {id:'watch:'+canonical(r.url),watchUrl:r.url,query,aliases:state.config.aliases,platform:r.platform||'dealer',country:r.country||'US',language:r.language||'en',searchUrl:'https://www.google.com/search?'+new URLSearchParams({q:query}),domain:new URL(r.url).hostname}});
  initSiteStats(state,plans);
  const scheduled=trigger==='schedule'&&!site&&!watchOnly&&!discoveryPlans;
- const room=scheduled&&Object.keys(state.siteStats).length>=19?repeatSlots(state,reportDay):budget;
+ const room=scheduled?auxiliarySlots(state,reportDay,budget):budget;
  const historical=trigger==='schedule'&&!watchOnly?historyPlansForCycle(state,reportDay,clock()).slice(0,Math.min(2,budget-count,room)):[];
  const continuations=watchOnly||site||discoveryPlans?[]:selectContinuations(state,plans,reportDay,clock(),Math.min(2,budget-count-historical.length,room-historical.length));
  const slots=Math.max(0,budget-count-historical.length-continuations.length);

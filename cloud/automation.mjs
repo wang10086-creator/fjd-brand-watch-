@@ -1,5 +1,5 @@
 import {cycleAt,bjDay,cycleForDay} from '../report-cycle.js';
-import {siteKey,auxiliaryItem} from '../coverage.js';
+import {siteKey,auxiliaryItem,repeatSlots,auxiliarySlots} from '../coverage.js';
 import {dayOf} from '../monitor.js';
 export const automationPolicy={searchHour:0,pushHour:10.5,dailyBudget:720,batchBudget:60};
 export function retryAfterAt(state){
@@ -43,6 +43,42 @@ export function unattemptedCount(state,day){
   }
  }
  return missing.size;
+}
+
+// Both the private projection and the read-only cron guard must give
+// unfinished delivery, publication and persistence priority over a scan skip.
+export function recoveryNeeded(runtime,archiveError,botError){
+ return !!(runtime.lastError||runtime.deliveryError||runtime.persistence==='unconfirmed'||
+  runtime.deferredStages?.length||archiveError||botError||runtime.deferredStage||
+  runtime.textExport?.status==='unconfirmed'||runtime.phase==='failed'||runtime.phase==='partial');
+}
+
+// Only a confirmed, durable end of work may suppress the rest of the night.
+// A single empty batch, a temporary source outage or a failed usage read
+// does not establish that the business cycle is complete.
+export function cycleCompletion(vault,day,now=Date.now()){
+ const {state,runtime={},delivery={}}=vault,quota=state.searchQuota;
+ const open={cycleComplete:false};
+ const cycle=cycleAt(now,state.monitor.reportPolicy);
+ if(!cycle.active||cycle.day!==day||vault.lastError||runtime.phase==='running'||
+    recoveryNeeded(runtime,delivery.archiveError,delivery.botError))return open;
+ if(quota?.cycleDay!==day||quota.remaining!==0||quota.day!==bjDay(now)||
+    (quota.reason&&!['daily-limit','monthly-limit'].includes(quota.reason)))return open;
+ const scope=state.monitor.coverageScopes?.[day];
+ if(!scope?.length||scope.some(p=>!p.watchUrl&&!state.siteStats?.[siteKey(p)])||
+    unattemptedCount(state,day)!==0||repeatSlots(state,day)!==0)return open;
+ // With the standard scope, history and detail work share the exhausted
+ // repeat slots. Small scopes can still have executable auxiliary work.
+ if(auxiliarySlots(state,day,1)>0&&(state.marketHistory?.day===day||
+    Object.values(state.marketDiscovery||{}).some(d=>d?.pending?.length)))return open;
+ // Calendar exhaustion may lift at midnight, including on a month rollover.
+ // A cycle limit already spent cannot be replenished by a date change.
+ const cycleSpent=Number.isInteger(quota.cycleLimit)&&quota.cycleLimit>0&&
+  Number.isInteger(quota.usedInCycle)&&quota.usedInCycle>=quota.cycleLimit;
+ if(quota.day!==day&&!cycleSpent){
+  return {cycleComplete:true,recheckAt:Date.parse(day+'T00:00:00+08:00')};
+ }
+ return {cycleComplete:true};
 }
 
 export function validChain(chain,day,now){

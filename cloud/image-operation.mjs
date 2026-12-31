@@ -11,6 +11,16 @@ export function adoptMonitorStatus(vault,status){
 }
 export function imageStatusProjection(vault,confirmed,now=Date.now()){
  const continuation=continuationInfo(confirmed?.automation||{},vault.runtime,now);
+ // Image-only jobs do not observe the private scan ledger. Preserve the
+ // confirmed same-cycle marker without copying unrelated/private fields.
+ const prior=confirmed?.automation?.continuation;
+ if(prior?.cycleComplete===true&&prior.day===continuation.day&&continuation.status!=='overnight'){
+  const at=prior.recheckAt==null?null:typeof prior.recheckAt==='number'?prior.recheckAt:Date.parse(prior.recheckAt);
+  if(at===null||Number.isFinite(at)){
+   continuation.cycleComplete=true;
+   if(at!==null)continuation.recheckAt=at;
+  }
+ }
  return {...confirmed,runtime:{...vault.runtime,chain:undefined},runId:vault.runtime?.runId||null,operations:vault.operationStatus,updatedAt:new Date(now).toISOString(),automation:{...(confirmed?.automation||{}),continuation,nextSearchAt:continuation.nextAttemptAt}};
 }
 export async function runImageOperation({budget,runId,clock=Date.now,enrich,save,publish,writeStatus,protect,refreshSummary,onBatch=()=>{},limit=4,target=null,operationStatus}){

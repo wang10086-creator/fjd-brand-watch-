@@ -4,7 +4,7 @@
 import {appendFile,readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {REPORT_POLICY,addDay,bjDay,cycleAt,cycleForDay} from '../report-cycle.js';
-import {isSkippedReportDay} from './automation.mjs';
+import {isSkippedReportDay,recoveryNeeded} from './automation.mjs';
 
 export const BACKUP_NIGHT_SCAN_CRONS=new Set([
  '17,47 10-23 * * *',
@@ -62,14 +62,7 @@ export function evaluateSchedulePreflight({
  }
 
  const runtime=status.runtime;
- if(
-  runtime.lastError||runtime.deliveryError||runtime.persistence==='unconfirmed'||
-  runtime.deferredStages?.length||status.automation?.archive?.error||status.automation?.bot?.error||
-  runtime.deferredStage||
-  runtime.textExport?.status==='unconfirmed'||
-  runtime.phase==='failed'||
-  runtime.phase==='partial'
- ){
+ if(recoveryNeeded(runtime,status.automation?.archive?.error,status.automation?.bot?.error)){
   return {skip:false,reason:'recovery-needed',day:bjDay(now)};
  }
 
@@ -112,6 +105,18 @@ export function evaluateSchedulePreflight({
 
  if(isDaySealedAndPublished(c.day,policy,skippedRanges,status,dailyTextIndex))
   return {skip:true,reason:'cycle-already-published',day:c.day};
+ const {continuation,coverage}=status.automation||{};
+ if(continuation?.day===c.day&&continuation.cycleComplete===true){
+  const seals=checkSealComplete();
+  if(!seals.skip)return seals;
+  if((coverage?.day&&coverage.day!==c.day)||coverage?.unattempted>0||continuation.unattempted>0)
+   return {skip:false,reason:'cycle-scan-incomplete',day:c.day};
+  if(continuation.recheckAt!=null){
+   const at=typeof continuation.recheckAt==='number'?continuation.recheckAt:Date.parse(continuation.recheckAt);
+   if(!Number.isFinite(at)||at<=now)return {skip:false,reason:'cycle-scan-recheck',day:c.day};
+  }
+  return {skip:true,reason:'cycle-scan-complete',day:c.day};
+ }
  if(now>=Date.parse(c.cutoffAt)-120000)return {skip:true,reason:'too-close-to-cutoff',day:c.day};
  if(status.automation?.continuation?.day===c.day&&status.automation.continuation.remainingBudget===0){
   return {skip:true,reason:'daily-budget-exhausted',day:c.day};
@@ -127,7 +132,6 @@ export function evaluateSchedulePreflight({
  const progress=status.automation?.progress;
  if(progress?.running&&progress.reportDay===c.day&&now-Date.parse(progress.startedAt)<23*60000)
   return {skip:true,reason:'active-scan',day:c.day};
- const coverage=status.automation?.coverage;
  const complete=coverage?.day===c.day&&coverage.total>0&&coverage.unattempted===0;
  const cooldownMs=(complete?15:3)*60000;
  if(lastScanMs>0&&now-lastScanMs<cooldownMs){
