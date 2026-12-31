@@ -1,3 +1,4 @@
+import {isColdReport} from './formal-cache.mjs';
 import {urlCheckAt} from '../url-status.js';
 // Fixed public-safe evidence snapshots. State remains the sole operational ledger.
 import {createHash} from 'node:crypto';
@@ -52,7 +53,7 @@ function buildReport(state,day,at){
  const entry={version:1,day,cycle,generatedAt:at,report,overview,chain:sm.updateChain.filter(e=>e.day===day)};entry.checksum=hash(snapshotPayload(entry));entry.status='pending';
  return entry;
 }
-export function syncFormalReceipts(vault){for(const [day,r] of Object.entries(vault.state.monitor.formalReports||{})){verifyFormal(r);const paused=vault.delivery.notionPaused===true,d=paused?vault.delivery.publicationReceipts?.[day]:vault.delivery.formalReceipts?.[day],p=vault.delivery.pushes?.[day];if(r.status==='published')continue;
+export function syncFormalReceipts(vault){for(const [day,r] of Object.entries(vault.state.monitor.formalReports||{})){if(isColdReport(r))continue;verifyFormal(r);const paused=vault.delivery.notionPaused===true,d=paused?vault.delivery.publicationReceipts?.[day]:vault.delivery.formalReceipts?.[day],p=vault.delivery.pushes?.[day];if(r.status==='published')continue;
  const previousStatus=r.status;
  if(paused&&d?.status==='saved'&&d.checksum!==r.checksum)throw Error('本地正式快照保存回执缺少匹配校验值');
  if(d?.checksum&&d.checksum!==r.checksum||p?.checksum&&p.checksum!==r.checksum)throw Error('正式日报发布回执校验值不一致');

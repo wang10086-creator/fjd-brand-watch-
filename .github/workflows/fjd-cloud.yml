@@ -30,7 +30,7 @@ on:
 permissions:
   contents: write
   pages: write
-  actions: write # Dispatch the Pages artifact workflow after bot commits.
+  actions: write # Pages and bounded same-workflow auto continuation on main.
 concurrency:
   group: fjd-cloud-monitor
   queue: max # Keep each review dispatch waiting instead of replacing an older pending run.
@@ -95,16 +95,26 @@ jobs:
           FEISHU_BASE_PREVIEW_MODE: ${{ vars.FEISHU_BASE_PREVIEW_MODE }}
           FEISHU_BASE_STATUS_WEBHOOK: ${{ secrets.FEISHU_BASE_STATUS_WEBHOOK }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          FJD_CHAIN_DISPATCH_DISABLED: ${{ vars.FJD_CHAIN_DISPATCH_DISABLED }}
+          FJD_TAVILY_DAILY_CAP_OVERRIDE: ${{ vars.FJD_TAVILY_DAILY_CAP_OVERRIDE }}
           FJD_OPERATION: ${{ inputs.operation }}
           FJD_SCHEDULE: ${{ github.event.schedule }}
           NODE_OPTIONS: --max-old-space-size=4096
         run: node cloud/runner.mjs
+      - name: 日报封版前保留作业窗口
+        id: mirror_guard
+        if: ${{ !cancelled() && steps.preflight.outputs.skip_run != 'true' && (github.event_name == 'schedule' || inputs.operation == 'auto') }}
+        run: |
+          # Also covers delayed cron and continuation events without a schedule.
+          if [[ "$(date -u +%H%M)" =~ ^01[012][0-9]$ ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: 准备单页 HTML 镜像组件
-        if: ${{ !cancelled() && steps.preflight.outputs.skip_run != 'true' && inputs.operation != 'digest' && inputs.operation != 'test-digest' && inputs.operation != 'check' && inputs.operation != 'images' && inputs.operation != 'review' && inputs.operation != 'url-check' && inputs.operation != 'base-evidence' && inputs.operation != 'history-sync' && github.event.schedule != '0,10 1 * * *' && github.event.schedule != '4,14 1 * * *' && github.event.schedule != '30,50 1 * * *' && github.event.schedule != '33,41,53 1 * * *' && github.event.schedule != '10,40 2 * * *' && github.event.schedule != '7,23,43 2 * * *' && github.event.schedule != '10 3-9 * * *' && github.event.schedule != '17 3-9 * * *' }}
+        if: ${{ !cancelled() && steps.preflight.outputs.skip_run != 'true' && steps.mirror_guard.outputs.skip != 'true' && inputs.operation != 'digest' && inputs.operation != 'test-digest' && inputs.operation != 'check' && inputs.operation != 'images' && inputs.operation != 'review' && inputs.operation != 'url-check' && inputs.operation != 'base-evidence' && inputs.operation != 'history-sync' && github.event.schedule != '0,10 1 * * *' && github.event.schedule != '4,14 1 * * *' && github.event.schedule != '30,50 1 * * *' && github.event.schedule != '33,41,53 1 * * *' && github.event.schedule != '10,40 2 * * *' && github.event.schedule != '7,23,43 2 * * *' && github.event.schedule != '10 3-9 * * *' && github.event.schedule != '17 3-9 * * *' }}
         continue-on-error: true
         run: bash cloud/prepare-archive.sh
       - name: 公开页面存档（独立于检索统计）
-        if: ${{ !cancelled() && steps.preflight.outputs.skip_run != 'true' && inputs.operation != 'digest' && inputs.operation != 'test-digest' && inputs.operation != 'check' && inputs.operation != 'images' && inputs.operation != 'review' && inputs.operation != 'url-check' && inputs.operation != 'base-evidence' && inputs.operation != 'history-sync' && github.event.schedule != '0,10 1 * * *' && github.event.schedule != '4,14 1 * * *' && github.event.schedule != '30,50 1 * * *' && github.event.schedule != '33,41,53 1 * * *' && github.event.schedule != '10,40 2 * * *' && github.event.schedule != '7,23,43 2 * * *' && github.event.schedule != '10 3-9 * * *' && github.event.schedule != '17 3-9 * * *' }}
+        if: ${{ !cancelled() && steps.preflight.outputs.skip_run != 'true' && steps.mirror_guard.outputs.skip != 'true' && inputs.operation != 'digest' && inputs.operation != 'test-digest' && inputs.operation != 'check' && inputs.operation != 'images' && inputs.operation != 'review' && inputs.operation != 'url-check' && inputs.operation != 'base-evidence' && inputs.operation != 'history-sync' && github.event.schedule != '0,10 1 * * *' && github.event.schedule != '4,14 1 * * *' && github.event.schedule != '30,50 1 * * *' && github.event.schedule != '33,41,53 1 * * *' && github.event.schedule != '10,40 2 * * *' && github.event.schedule != '7,23,43 2 * * *' && github.event.schedule != '10 3-9 * * *' && github.event.schedule != '17 3-9 * * *' }}
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

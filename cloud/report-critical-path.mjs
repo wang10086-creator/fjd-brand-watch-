@@ -1,3 +1,4 @@
+import {isColdReport} from './formal-cache.mjs';
 import {freezeReport} from './formal-reports.mjs';
 // No second ledger or writer: callbacks use the runner's original atomic store.
 // A failed checkpoint MUST escape before export or any further business effect.
@@ -17,7 +18,7 @@ export async function runReportCriticalPath({vault,day,checkpoint,deliver,publis
 export function formalTextFeed(state){
  const formalReports={};
  for(const [day,r]of Object.entries(state.monitor?.formalReports||{})){
-  if(!r||typeof r!=='object')continue;
+  if(!r||typeof r!=='object'||isColdReport(r))continue;
   formalReports[day]={...r,...(r.receipt?{receipt:structuredClone(r.receipt)}:{})};
  }
  return {version:1,rows:[],monitor:{version:1,formalReports}};
