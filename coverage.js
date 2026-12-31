@@ -72,3 +72,19 @@ export function stageQueue(plans,state,day,{limit=60,now=Date.now(),excluded=[],
  const batch=candidates.slice(0,cap);
  return {first,candidates,batch,cycleComplete:!first&&!batch.length&&!excluded.length};
 }
+
+// Rank the remaining sites before slicing the batch. Never use lastAttemptAt here.
+export function tavilyPool(candidates,stats,day,slots){
+ if(!(slots>0))return new Set();
+ const keys=[...new Set(candidates.filter(p=>!p.watchUrl&&!p.historicalEntry&&!p.continuationKey).map(siteKey))]
+  .filter(k=>stats[k]?.lastTavilyCycleDay!==day);
+ const date=v=>typeof v==='number'?v:Date.parse(v)||0;
+ const known=r=>Number(!!(r.lastIndexConfirmedAt&&r.lastTavilyAt));
+ keys.sort((a,b)=>{
+  const x=stats[a]||{},y=stats[b]||{};
+  return known(x)-known(y)||date(x.lastIndexConfirmedAt)-date(y.lastIndexConfirmedAt)||
+    date(x.lastTavilyAt)-date(y.lastTavilyAt)||(y.consecutiveIndexFailures||0)-(x.consecutiveIndexFailures||0)||
+    (a<b?-1:a>b?1:0);
+ });
+ return new Set(keys.slice(0,slots));
+}

@@ -5,14 +5,14 @@ import {siteCoverage} from '../coverage.js';
 const now=Date.parse('2026-10-21T12:00:00Z'),plan={id:'p',domain:'shop.example',platform:'shop',country:'US',language:'en',aliases:['FJDynamics','Trion','FJD','Sveaverken','丰疆智能'],query:'site:shop.example FJDynamics',termRules:[{text:'FJD',requiresContext:true,contextTerms:['RTK','robot']}]};
 const rss=(url='https://shop.example/item')=>({ok:true,text:async()=>'<rss><channel><item><link>'+url+'</link><title>FJDynamics AT2 for sale</title></item></channel></rss>'});
 const zero=()=>({ok:true,text:async()=>'<div class="no-results">No results found for FJD</div>'});
-test('three scoped failures cool only that source/domain; recovery probe resets it',async()=>{
+test('off-domain RSS responses immediately cool only that source/domain; recovery probe resets it',async()=>{
  const state={searchProviders:{primaryUntil:now+3600000}},calls=[];let good=false;
  const fetcher=async url=>{calls.push(url);return url.includes('bing.com')?rss(good?'https://shop.example/a':'https://outside.example/a'):zero()};
  for(let i=0;i<3;i++)await cloudSearch(plan,{state,fetcher,now:now+i});
  assert.ok(state.searchProviders.health.rss.domains['shop.example'].until>now);
- await cloudSearch(plan,{state,fetcher,now:now+1000});assert.equal(calls.filter(u=>u.includes('bing.com')).length,3);
- await cloudSearch({...plan,domain:'other.example'},{state,fetcher,now:now+1000});assert.equal(calls.filter(u=>u.includes('bing.com')).length,4);
- good=true;const result=await cloudSearch(plan,{state,fetcher,now:now+16*60000});assert.equal(result.outcome,'hit');assert.equal(state.searchProviders.health.rss.domains['shop.example'].consecutive,0);
+ await cloudSearch(plan,{state,fetcher,now:now+1000});assert.equal(calls.filter(u=>u.includes('bing.com')).length,1);
+ await cloudSearch({...plan,domain:'other.example'},{state,fetcher,now:now+1000});assert.equal(calls.filter(u=>u.includes('bing.com')).length,2);
+ good=true;const result=await cloudSearch(plan,{state,fetcher,now:now+31*60000});assert.equal(result.outcome,'hit');assert.equal(state.searchProviders.health.rss.domains['shop.example'].consecutive,0);
 });
 test('known Bing wrapper is decoded before scope checks; unknown and nested wrappers rejected',async()=>{
  const wrap=u=>'https://www.bing.com/ck/a?u=a1'+Buffer.from(u).toString('base64url');
@@ -65,25 +65,17 @@ test('simplifiedQuery deduplicates case-identical aliases and searchPlan support
  await searchPlan(plan,{apiKey:'',retries:0,fetcher:async(_url,opts)=>{keylessHeaders.push(opts.headers);return {ok:true,json:async()=>({results:[{url:'https://shop.example/a',title:'FJDynamics AT2',content:'FJDynamics AT2 for sale'}]})}}});
  assert.equal(keylessHeaders[0]['X-Tavily-Access-Mode'],'keyless');assert.equal(keylessHeaders[0].Authorization,undefined);
 });
-test('Bing RSS retries once with brand-only site:domain query on cross-language scope-unverified and stays fail-closed if still off-domain',async()=>{
+test('off-domain RSS goes directly to independent HTML, cools only that domain and never authorizes an unrelated result',async()=>{
  const intentPlan={...plan,terms:['αγορά','πωλητής']};
- const calls=[];
- const res=await cloudSearch(intentPlan,{
-  state:{searchProviders:{primaryUntil:now+60000}},now,
-  fetcher:async url=>{
-   calls.push(url);
-   if(url.includes('bing.com')&&decodeURIComponent(url).includes('αγορά'))return rss('https://outside.example/a');
-   if(url.includes('bing.com'))return rss('https://shop.example/hit');
-   return zero();
-  }
- });
- assert.equal(calls.filter(u=>u.includes('bing.com')).length,2);
- assert.equal(res.outcome,'hit');assert.equal(res.results[0].url,'https://shop.example/hit');
- assert.doesNotMatch(res.effectivePlan.query,/αγορά/);
- // Still fails closed as scope-unverified if compact retry also returns off-domain results
- await assert.rejects(cloudSearch(intentPlan,{
-  state:{searchProviders:{primaryUntil:now+60000}},now,
-  fetcher:async url=>url.includes('bing.com')?rss('https://outside.example/still-off'):({ok:false,status:403,headers:new Headers()})
- }),e=>e.code==='scope-unverified');
+ const calls=[],state={searchProviders:{primaryUntil:now+60000}};
+ await assert.rejects(cloudSearch(intentPlan,{state,now,fetcher:async url=>{
+  calls.push(url);
+  if(url.includes('bing.com'))return rss('https://outside.example/a');
+  return {ok:false,status:403,headers:new Headers()};
+ }}),e=>e.code==='scope-unverified');
+ assert.equal(calls.filter(u=>u.includes('bing.com')).length,1);
+ assert.ok(calls.some(u=>u.includes('duckduckgo')));
+ assert.ok(state.searchProviders.health.rss.domains[plan.domain].until>now);
+ assert.ok(!state.searchProviders.rssUntil);
 });
 

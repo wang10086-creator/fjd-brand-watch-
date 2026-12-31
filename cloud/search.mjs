@@ -1,4 +1,5 @@
-import {bjDay} from '../report-cycle.js';
+import {siteKey} from '../coverage.js';
+import {cycleAt} from '../report-cycle.js';
 import {retryAfterMs} from '../search-retry.js';
 import {publicHtmlSearch} from './html-search.mjs';
 import {searchPlan,simplifiedQuery} from '../search-engine.js';
@@ -45,14 +46,14 @@ export function parseRss(text){
  if(rejected&&!results.length)throw Object.assign(Error('搜索结果链接未能安全还原，目标范围待核实'),{code:'scope-unverified',linkError:'wrapper-unverified'});
  return results;
 }
-export async function cloudSearch(plan,{state={},tavily,fetcher=fetch,wait,signal,now=Date.now(),totalMs=60000,sourceBudgets={primary:20000,rss:12000,web:15000},acceptListingSeed=false}={}){
+export async function cloudSearch(plan,{state={},tavily,tavilyEligibleSites,reportDay,fetcher=fetch,wait,signal,now=Date.now(),totalMs=60000,sourceBudgets={primary:20000,rss:12000,web:15000},acceptListingSeed=false}={}){
  state.searchProviders||={};const providers=state.searchProviders,attempts=[],sourceTrace=[],began=Date.now();let first;
  const scopedQuery=q=>[plan.domain?'site:'+plan.domain:'',q].filter(Boolean).join(' ');
  const query=plan.watchUrl?plan.query:scopedQuery(simplifiedQuery(plan,now));
  // Simpler queries still retain the target, required brand context and exclusions.
- const compact=plan.watchUrl?plan.query:scopedQuery(simplifiedQuery({...plan,terms:[]},now,1));
  const shortPair=plan.watchUrl?plan.query:scopedQuery(simplifiedQuery({...plan,terms:[]},now));
- const day=bjDay(now),site=JSON.stringify([plan.platform,plan.domain||plan.country]);
+ const day=reportDay||cycleAt(now).day,site=siteKey(plan);
+ const selected=!tavilyEligibleSites||tavilyEligibleSites.has(site);
  const seen=tavily&&providers.tavilySites?.day===day?providers.tavilySites.sites:[];
  const quotaSkip=(trace,reason)=>{trace.called=false;trace.outcome='quota-skip';trace.reason=reason;};
  // A healthy source with recent successful recovery may precede one repeatedly failing.
@@ -60,6 +61,7 @@ export async function cloudSearch(plan,{state={},tavily,fetcher=fetch,wait,signa
  // Prefer a free index that recently returned in-scope evidence for this
  // site. After repeated off-site feeds, try the independent HTML index first.
  const rank=name=>{
+  if(name==='primary'&&tavilyEligibleSites&&selected)return -3;
   if(!tavily||name==='primary')return 0;
   const h=healthState(providers,name,plan.domain).local;
   if(h.lastHitAt&&now-Date.parse(h.lastHitAt)<7*86400000&&!h.consecutive)return -2;
@@ -68,6 +70,9 @@ export async function cloudSearch(plan,{state={},tavily,fetcher=fetch,wait,signa
  const order=[...sourceNames].sort((a,b)=>Number(cooling(providers,a,plan.domain,now))-Number(cooling(providers,b,plan.domain,now))||rank(a)-rank(b)||penalty(a)-penalty(b));
  for(const name of order){
   const at=new Date(now).toISOString(),trace={source:name,at,called:false};sourceTrace.push(trace);
+  if(name==='primary'&&!selected){
+   quotaSkip(trace,'not-selected-for-tavily-slot');continue;
+  }
   if(name==='primary'&&((!tavily&&fetcher===fetch)||seen.includes(site))){
    quotaSkip(trace,tavily?'site-already-tried':'no-budget');continue;
   }
@@ -98,13 +103,7 @@ export async function cloudSearch(plan,{state={},tavily,fetcher=fetch,wait,signa
     };
     const rssQuery=tavily&&providers.rssMisses>=3?shortPair:query;
     const firstRss=await fetchRss(rssQuery);
-    if(plan.domain&&!plan.watchUrl&&(tavily||plan.terms?.length)&&firstRss.results.length&&!firstRss.results.some(r=>inTarget(r.url,plan.domain))){
-     if(compact!==rssQuery){
-      const retry=await fetchRss(compact);
-      // An empty narrower retry cannot prove an off-domain first attempt.
-      if(retry.results.length)return retry;
-     }
-    }
+    // A domain mismatch is not an empty result. Try another index immediately.
     if(!acceptListingSeed&&plan.domain&&firstRss.results.length){
      const rssScoped=firstRss.results.filter(r=>inTarget(r.url,plan.domain));
      const detailScope=detailScopeForDomain(plan.domain);
@@ -141,7 +140,7 @@ export async function cloudSearch(plan,{state={},tavily,fetcher=fetch,wait,signa
  const e=first||Object.assign(Error('搜索来源冷却或预算不足，任务待补查'),{code:'cooldown-skip'});e.attempts=attempts;e.sourceTrace=sourceTrace;e.outcome='pending';
  // Domain-specific failures never stop unrelated sites.
  const primary=sourceTrace.find(t=>t.source==='primary');
- const unavailable=primary?.outcome==='quota-skip'&&['daily-limit','monthly-limit','usage-unconfirmed','missing-key','ledger-unconfirmed','service-limit'].includes(primary.reason);
+ const unavailable=(tavily&&tavily.summary?.().remaining===0)||primary?.outcome==='quota-skip'&&['daily-limit','monthly-limit','usage-unconfirmed','missing-key','ledger-unconfirmed','service-limit'].includes(primary.reason);
  const active=unavailable?sourceNames.filter(n=>n!=='primary'):sourceNames;
  e.noRequest=!!tavily&&!sourceTrace.some(t=>t.called);
  e.stop=active.every(n=>(providers[n+'Until']||0)>now);
