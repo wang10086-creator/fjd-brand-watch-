@@ -45,7 +45,7 @@ test('search, category and shop listings discover cards without retaining a list
 test('persisted frontier progresses beyond first ten, a failed front candidate cannot starve the rest',async()=>{
  const routes={'https://jd.com/search':listing()};for(let i=0;i<12;i++)routes[`https://jd.com/${i}.html?sku=red`]=i===0?{status:403,headers:{},text:''}:detail();
  const x=harness(routes),seen=new Set();let previous={};
- for(let i=0;i<4;i++){const r=await marketBatch(x.setup).expand([{url:'https://jd.com/search'}],plan,JSON.parse(JSON.stringify(previous)));r.results.forEach(v=>seen.add(v.url));previous=r.discovery;assert.ok(r.discovery.requests<=24)}
+ for(let i=0;i<4;i++){if(i)x.advance(31*60000);const r=await marketBatch(x.setup).expand([{url:'https://jd.com/search'}],plan,JSON.parse(JSON.stringify(previous)));r.results.forEach(v=>seen.add(v.url));previous=r.discovery;assert.ok(r.discovery.requests<=24)}
  assert.equal(seen.size,11);assert.ok(seen.has('https://jd.com/11.html?sku=red'));assert.equal(x.calls.filter(u=>u==='https://jd.com/0.html?sku=red').length,1);assert.equal(previous.pending.length,1);assert.equal(previous.pending[0].reason,'http');
 });
 test('title-free brand in main description is retained, recommendations cannot change its primary proof',async()=>{
@@ -99,7 +99,7 @@ test('durable detail continuation runs without another index request, and respec
  const s=await initialState();s.rows=[];s.config={...s.config,regions:['CN'],platforms:['jd-cn']};s.selectedBrandIds=[];s.customAliases=['FJDynamics'];let searches=0;
  const x=harness({'https://jd.com/search':listing(7),...Object.fromEntries(Array.from({length:7},(_,i)=>[`https://jd.com/${i}.html?sku=red`,detail()]))});const options={budget:1,imageVerifier:async()=>{},now:()=>new Date(x.setup.clock()).toISOString(),clock:x.setup.clock,wait:async()=>{},fetcher:async()=>{searches++;return {ok:true,json:async()=>({results:[{url:'https://jd.com/search',title:'FJDynamics'}]})}}};
  await scan(s,{...options,marketProcessor:x.batch});assert.equal(searches,1);assert.equal(s.rows.length,4);
- x.advance(21*60000);await scan(s,{...options,marketProcessor:marketBatch(x.setup)});assert.equal(searches,1);assert.equal(s.rows.length,7);assert.equal(s.history[0].items[0].provider,'电商详情续查');
+ x.advance(31*60000);await scan(s,{...options,marketProcessor:marketBatch(x.setup)});assert.equal(searches,1);assert.equal(s.rows.length,7);assert.equal(s.history[0].items[0].provider,'电商详情续查');
  const requests=x.calls.length;await assert.rejects(scan(s,{...options,marketProcessor:marketBatch(x.setup),checkpoint:async()=>{throw Error('isolated save failure')}}),/save failure/);assert.equal(x.calls.length,requests);
 });
 test('Product microdata on list cards is not the page primary product; single card search stays unconfirmed/list',async()=>{

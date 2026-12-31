@@ -1,10 +1,10 @@
-// Lightweight, zero-write preflight guard for off-peak backup schedule crons.
-// Original schedule crons and manual workflow_dispatch runs are never skipped.
+// Read-only guard for every scheduled wakeup. Beijing time, not the nominal
+// cron, decides whether there is scan or seal work. Dispatches bypass this check.
 // Fail-open on any network/read error so a needed scan or daily seal is never suppressed.
 import {appendFile,readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {REPORT_POLICY,addDay,bjDay,cycleAt,cycleForDay} from '../report-cycle.js';
-import {isSkippedReportDay} from './automation.mjs';
+import {isSkippedReportDay,recoveryNeeded} from './automation.mjs';
 
 export const BACKUP_NIGHT_SCAN_CRONS=new Set([
  '17,47 10-23 * * *',
@@ -56,21 +56,13 @@ export function evaluateSchedulePreflight({
 }={}){
  if(eventName!=='schedule')return {skip:false,reason:'non-schedule-event',day:null};
  const isNightBackup=BACKUP_NIGHT_SCAN_CRONS.has(schedule);
- const isSealBackup=BACKUP_SEAL_WATCHDOG_CRONS.has(schedule);
- if(!isNightBackup&&!isSealBackup)return {skip:false,reason:'primary-schedule',day:null};
 
  if(!status||typeof status!=='object'||!status.runtime){
   return {skip:false,reason:'status-unavailable-fail-open',day:null};
  }
 
  const runtime=status.runtime;
- if(
-  runtime.lastError||
-  runtime.deferredStage||
-  runtime.textExport?.status==='unconfirmed'||
-  runtime.phase==='failed'||
-  runtime.phase==='partial'
- ){
+ if(recoveryNeeded(runtime,status.automation?.archive?.error,status.automation?.bot?.error)){
   return {skip:false,reason:'recovery-needed',day:bjDay(now)};
  }
 
@@ -78,10 +70,10 @@ export function evaluateSchedulePreflight({
  const today=bjDay(now);
  const yesterday=addDay(today,-1);
 
+ if(!Array.isArray(dailyTextIndex?.reports)){
+  return {skip:false,reason:'daily-text-unavailable-fail-open',day:today};
+ }
  const checkSealComplete=()=>{
-  if(!dailyTextIndex||!Array.isArray(dailyTextIndex.reports)){
-   return {skip:false,reason:'daily-text-unavailable-fail-open',day:today};
-  }
   const dueAt=runtime.reportTiming?.dueAt;
   if(typeof dueAt==='string'&&dueAt){
    const dueDay=dueAt.slice(0,10);
@@ -99,30 +91,49 @@ export function evaluateSchedulePreflight({
   return {skip:true,reason:'today-already-sealed-and-published',day:today};
  };
 
- if(isSealBackup)return checkSealComplete();
-
- // Night off-peak scan backup.
  const c=cycleAt(now,policy);
  if(!c.active){
   const pushMs=Date.parse(c.pushAt);
   if(now>=pushMs){
    const sealCheck=checkSealComplete();
-   return sealCheck.skip?sealCheck:{skip:false,reason:'delayed-night-cron-seal-needed',day:sealCheck.day};
+   return sealCheck.skip||!isNightBackup?sealCheck:{skip:false,reason:'delayed-night-cron-seal-needed',day:sealCheck.day};
   }
+  const previous=checkSealComplete();
+  if(!previous.skip&&previous.day!==today)return previous;
   return {skip:true,reason:'post-cutoff-pre-seal-window',day:c.day};
  }
 
- if(status.automation?.continuation?.day===c.day&&Number(status.automation?.continuation?.remainingBudget)===0){
+ if(isDaySealedAndPublished(c.day,policy,skippedRanges,status,dailyTextIndex))
+  return {skip:true,reason:'cycle-already-published',day:c.day};
+ const {continuation,coverage}=status.automation||{};
+ if(continuation?.day===c.day&&continuation.cycleComplete===true){
+  const seals=checkSealComplete();
+  if(!seals.skip)return seals;
+  if((coverage?.day&&coverage.day!==c.day)||coverage?.unattempted>0||continuation.unattempted>0)
+   return {skip:false,reason:'cycle-scan-incomplete',day:c.day};
+  if(continuation.recheckAt!=null){
+   const at=typeof continuation.recheckAt==='number'?continuation.recheckAt:Date.parse(continuation.recheckAt);
+   if(!Number.isFinite(at)||at<=now)return {skip:false,reason:'cycle-scan-recheck',day:c.day};
+  }
+  return {skip:true,reason:'cycle-scan-complete',day:c.day};
+ }
+ if(now>=Date.parse(c.cutoffAt)-120000)return {skip:true,reason:'too-close-to-cutoff',day:c.day};
+ if(status.automation?.continuation?.day===c.day&&status.automation.continuation.remainingBudget===0){
   return {skip:true,reason:'daily-budget-exhausted',day:c.day};
  }
 
- const cooldownUntil=Number(status.automation?.cooldownUntil||0);
+ const cooldown=status.automation?.cooldownUntil;
+ const cooldownUntil=Number.isFinite(Number(cooldown))?Number(cooldown):Date.parse(cooldown);
  if(Number.isFinite(cooldownUntil)&&cooldownUntil>now){
   return {skip:true,reason:'provider-cooldown-active',day:c.day};
  }
 
  const lastScanMs=latestScheduledScanMs(status,c.day);
- const cooldownMs=schedule==='4,14 1 * * *'?12*60000:18*60000;
+ const progress=status.automation?.progress;
+ if(progress?.running&&progress.reportDay===c.day&&now-Date.parse(progress.startedAt)<23*60000)
+  return {skip:true,reason:'active-scan',day:c.day};
+ const complete=coverage?.day===c.day&&coverage.total>0&&coverage.unattempted===0;
+ const cooldownMs=(complete?15:3)*60000;
  if(lastScanMs>0&&now-lastScanMs<cooldownMs){
   return {skip:true,reason:'recent-scan-within-cooldown',day:c.day,ageMs:now-lastScanMs};
  }
@@ -135,7 +146,7 @@ async function fetchDataCloudJson({repository,branch,path,token,fetcher=fetch}){
  if(token)headers.Authorization='Bearer '+token;
  const url=`https://api.github.com/repos/${repository}/contents/${path}?ref=${encodeURIComponent(branch)}`;
  try{
-  const res=await fetcher(url,{headers,signal:AbortSignal.timeout(10000)});
+  const res=await fetcher(url,{headers,signal:AbortSignal.timeout(6500)});
   if(!res.ok)return null;
   return await res.json();
  }catch{
@@ -152,7 +163,7 @@ export async function runSchedulePreflight({
 }={}){
  const eventName=String(env.GITHUB_EVENT_NAME||'');
  const schedule=String(env.FJD_SCHEDULE||'');
- const needsRemote=eventName==='schedule'&&(BACKUP_NIGHT_SCAN_CRONS.has(schedule)||BACKUP_SEAL_WATCHDOG_CRONS.has(schedule));
+ const needsRemote=eventName==='schedule';
  let status=null;
  let dailyTextIndex=null;
  let skippedRanges=[];

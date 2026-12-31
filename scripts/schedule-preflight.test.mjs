@@ -8,6 +8,10 @@ import {
  runSchedulePreflight
 } from '../cloud/schedule-preflight.mjs';
 import {REPORT_POLICY} from '../report-cycle.js';
+import {cycleCompletion,progressSnapshot,retryAfterAt} from '../cloud/automation.mjs';
+import {continuationInfo} from '../execution-progress.js';
+import {imageStatusProjection} from '../cloud/image-operation.mjs';
+import {siteCoverage,siteKey} from '../coverage.js';
 
 const SKIPPED=[{from:'2026-11-15',to:'2026-11-26'}];
 
@@ -58,15 +62,15 @@ function sampleDailyText(days=['2026-11-14']){
  };
 }
 
-test('manual workflow_dispatch and primary crons are never skipped',()=>{
+test('manual operations always enter; all primary crons exit after a complete daytime seal',()=>{
  const status=sampleStatus({formalReports:[{day:'2026-11-14',status:'published'},{day:'2026-11-27',status:'published'}]});
  const index=sampleDailyText(['2026-11-14','2026-11-27']);
  const now=Date.parse('2026-11-27T01:50:00Z');
  assert.equal(evaluateSchedulePreflight({eventName:'workflow_dispatch',schedule:'',now,status,dailyTextIndex:index,skippedRanges:SKIPPED}).skip,false);
  for(const primary of ['0,30 10-23 * * *','0,30 0 * * *','0,10 1 * * *','30,50 1 * * *','10,40 2 * * *','10 3-9 * * *']){
   const res=evaluateSchedulePreflight({eventName:'schedule',schedule:primary,now,status,dailyTextIndex:index,skippedRanges:SKIPPED});
-  assert.equal(res.skip,false,primary);
-  assert.equal(res.reason,'primary-schedule');
+  assert.equal(res.skip,true,primary);
+  assert.equal(res.reason,'today-already-sealed-and-published');
  }
 });
 
@@ -261,4 +265,160 @@ test('fjd-cloud.yml wires all off-peak backup crons, preflight guard, and preser
   const matches=yml.match(new RegExp(`github\\.event\\.schedule != '${cron.replace(/\*/g,'\\*')}'`,'g'))||[];
   assert.equal(matches.length,2,`expected mirror steps to skip ${cron}`);
  }
+});
+
+test('a late day watchdog scans the new Beijing cycle even when both previous days are sealed',()=>{
+ const day='2026-11-29',prev=['2026-11-27','2026-11-28'];
+ const status=sampleStatus({formalReports:prev.map(day=>({day,status:'published'}))});
+ const now=Date.parse('2026-11-28T18:18:00+08:00');
+ const check=(at=now,schedule='17 3-9 * * *')=>evaluateSchedulePreflight({
+  eventName:'schedule',schedule,now:at,status,dailyTextIndex:sampleDailyText(prev)
+ });
+ status.automation.coverage={day,total:414,unattempted:238};
+ status.automation.progress={reportDay:day,endedAt:new Date(now-180000).toISOString()};
+ assert.equal(check().skip,false);
+ assert.equal(check().day,day);
+ assert.equal(check(now-1).skip,true);
+ for(const cron of [...BACKUP_NIGHT_SCAN_CRONS,...BACKUP_SEAL_WATCHDOG_CRONS,'0,30 10-23 * * *']){
+  assert.equal(check(now,cron).skip,false,cron);
+  assert.equal(check(Date.parse('2026-11-28T14:35:00+08:00'),cron).skip,true,cron);
+ }
+ status.automation.coverage.unattempted=0;
+ assert.equal(check().skip,true);
+ status.automation.coverage.unattempted=238;
+ status.automation.cooldownUntil=new Date(now+1).toISOString();
+ assert.equal(check().reason,'provider-cooldown-active');
+ assert.equal(check(now+1).skip,false);
+ status.automation.progress={reportDay:day,startedAt:new Date(now-300000).toISOString(),running:true};
+ assert.equal(check(now+1).reason,'active-scan');
+ assert.equal(check(now+24*60000).skip,false);
+ status.automation.continuation={day,remainingBudget:0};
+ assert.equal(check(now+24*60000).reason,'daily-budget-exhausted');
+ assert.equal(check(Date.parse(day+'T09:18:00+08:00')).reason,'too-close-to-cutoff');
+});
+
+test('primary cron reads both public summaries and fails open on an incomplete read or outstanding delivery',async()=>{
+ const day='2026-11-27';
+ const status=sampleStatus({formalReports:[{day,status:'published'}]});
+ const env={GITHUB_EVENT_NAME:'schedule',FJD_SCHEDULE:'0,30 10-23 * * *'};
+ const config={repository:'fixture/repo',skippedReportRanges:SKIPPED};
+ const run=(fetcher)=>runSchedulePreflight({env,config,now:Date.parse(day+'T12:00:00+08:00'),fetcher});
+ const calls=[];
+ const fetcher=async(url,options)=>{
+  calls.push(url);
+  assert.equal(options.method||'GET','GET');
+  return {ok:true,json:async()=>url.includes('daily-text')?sampleDailyText([day]):status};
+ };
+ assert.equal((await run(fetcher)).skip,true);
+ assert.equal(calls.length,2);
+ assert.equal((await run(async()=>{throw Error('offline')})).skip,false);
+ status.runtime.deferredStage='delivery';
+ assert.equal((await run(fetcher)).reason,'recovery-needed');
+});
+
+const night='2027-01-01',priorDays=['2026-12-30','2026-12-31'];
+const evening=Date.parse('2026-12-31T19:30:00+08:00'),midnight=Date.parse(night+'T00:00:00+08:00');
+function finishedNight(count=414){
+ const scope=Array.from({length:count},(_,i)=>({platform:'p',domain:i+'.example'}));
+ const items=[...scope,...scope.slice(0,Math.floor(count/19))].map(p=>({...p,plan:p,status:'失败',at:new Date(evening-60000).toISOString()}));
+ return {runtime:{phase:'ready'},delivery:{pushes:{},receipts:{}},state:{
+  config:{regions:[],platforms:[]},siteStats:Object.fromEntries(scope.map(p=>[siteKey(p),{}])),
+  searchQuota:{day:priorDays[1],cycleDay:night,remaining:0,usedToday:32,dailyCap:32,cycleLimit:32,usedInCycle:32,reason:'daily-limit'},
+  monitor:{reportPolicy:REPORT_POLICY,coverageScopes:{[night]:scope},
+   formalReports:Object.fromEntries(priorDays.map(day=>[day,{status:'published'}])),
+   runs:[{trigger:'schedule',reportDay:night,attempted:items.length,items,endedAt:new Date(evening-60000).toISOString()}]}
+ }};
+}
+const preflight=(status,now=evening,schedule='0,30 10-23 * * *')=>evaluateSchedulePreflight({
+ eventName:'schedule',schedule,now,status,dailyTextIndex:sampleDailyText(priorDays)
+});
+
+test('AC-10 actual publicStatus skips 56 completed night wakes with 285 unused slots; 09:33 still seals',async ctx=>{
+ ctx.mock.timers.enable({apis:['Date'],now:evening});
+ const source=await readFile(new URL('../cloud/runner.mjs',import.meta.url),'utf8');
+ const body=source.slice(source.indexOf('function publicStatus()'),source.indexOf('function baseDeliveryOptions()'));
+ const vault=finishedNight(),noop=()=>({});
+ const deps={vault,env:{},config:{},operation:()=>'auto',continuationInfo,cycleCompletion,retryAfterAt,
+  historySummary:noop,siteCoverage,progressSnapshot,baseStatusSummary:noop,cycleAt:noop,nextDailyTime:noop,
+  baseReviewStatus:noop,workflowBridge:{state:noop},baseAppCredentials:noop,baseReviewReceipts:noop};
+ const project=new Function(...Object.keys(deps),body+';return publicStatus;')(...Object.values(deps));
+ const before=JSON.stringify(vault);
+ const status=JSON.parse(JSON.stringify(project()));
+ assert.equal(JSON.stringify(vault),before);
+ assert.equal(status.automation.continuation.remainingBudget,285);
+ assert.equal(status.automation.coverage.unattempted,0);
+ assert.equal(status.automation.continuation.cycleComplete,true);
+ assert.equal(status.automation.continuation.recheckAt,undefined);
+ for(let i=0;i<56;i++){
+  const at=evening+i*900000;
+  assert.deepEqual(preflight(status,at,i%2?'17,47 10-23 * * *':'0,30 10-23 * * *'),
+   {skip:true,reason:'cycle-scan-complete',day:night});
+ }
+ const calls=[];
+ const decision=await runSchedulePreflight({
+  now:evening,config:{repository:'fixture/repo'},env:{GITHUB_EVENT_NAME:'schedule'},
+  fetcher:async(url,opts)=>{
+   calls.push(opts.method||'GET');
+   return {ok:true,json:async()=>url.includes('daily-text')?sampleDailyText(priorDays):status};
+  }
+ });
+ assert.deepEqual(calls,['GET','GET']);assert.equal(decision.reason,'cycle-scan-complete');
+ assert.equal(imageStatusProjection(vault,status,evening).automation.continuation.cycleComplete,true);
+ assert.deepEqual(preflight(status,Date.parse(night+'T09:33:00+08:00'),'33,41,53 1 * * *'),
+  {skip:false,reason:'today-seal-pending',day:night});
+ assert.equal(preflight(status,Date.parse(night+'T19:30:00+08:00')).skip,false);
+});
+
+test('AC-10 stale completion never blocks outstanding scans, report repair or a midnight recheck',()=>{
+ const make=()=>sampleStatus({continuation:{day:night,remainingBudget:285,cycleComplete:true},
+  formalReports:priorDays.map(day=>({day,status:'published'}))});
+ for(const runtime of [{lastError:'pending'},{deferredStage:'delivery'},{phase:'partial'},
+  {persistence:'unconfirmed'},{textExport:{status:'unconfirmed'}}]){
+  const s=make();Object.assign(s.runtime,runtime);
+  assert.equal(preflight(s).reason,'recovery-needed');
+ }
+ const status=make();
+ status.automation.archive.formalReports.shift();
+ assert.equal(preflight(status).reason,'prior-day-seal-pending');
+ const s=make();
+ s.automation.coverage={day:night,total:414,unattempted:1};
+ s.automation.progress={reportDay:night,endedAt:new Date(evening-1000).toISOString()};
+ assert.equal(preflight(s).skip,false);
+ s.automation.coverage.unattempted=0;
+ s.automation.continuation.recheckAt=midnight;
+ assert.equal(preflight(s,midnight-1).reason,'cycle-scan-complete');
+ assert.equal(preflight(s,midnight).skip,false);
+ s.automation.continuation.recheckAt=new Date(midnight).toISOString();
+ assert.equal(preflight(s,midnight+1).skip,false);
+ s.automation.continuation.recheckAt='malformed';
+ assert.equal(preflight(s).skip,false);
+});
+
+test('AC-01 cycle completion requires current confirmed quota, exhausted retries and no eligible auxiliary work',()=>{
+ const done=v=>cycleCompletion(v,night,evening).cycleComplete;
+ for(const update of [{cycleDay:'2026-12-31'},{day:'2026-12-30'},{remaining:1},
+   {reason:'ledger-unconfirmed'},{reason:'usage-unconfirmed'},{reason:'service-limit'}]){
+  const v=finishedNight();Object.assign(v.state.searchQuota,update);assert.equal(done(v),false);
+ }
+ const v=finishedNight(),quota=v.state.searchQuota;
+ quota.usedInCycle=6;
+ const result=cycleCompletion(v,night,evening);
+ assert.deepEqual(result,{cycleComplete:true,recheckAt:midnight});
+ const confirmed=sampleStatus({continuation:{...result,day:night},formalReports:priorDays.map(day=>({day,status:'published'}))});
+ const image=imageStatusProjection(v,confirmed,evening);
+ assert.equal(image.automation.continuation.recheckAt,midnight);
+ assert.equal(preflight(image,midnight).skip,false);
+ assert.equal(cycleCompletion(v,night,midnight).cycleComplete,false);
+ quota.usedInCycle=32;
+ v.runtime.lastError='pending';assert.equal(done(v),false);
+ delete v.runtime.lastError;
+ v.delivery.archiveError='pending';assert.equal(done(v),false);
+ delete v.delivery.archiveError;
+ const items=v.state.monitor.runs[0].items;
+ items.pop();assert.equal(done(v),false);
+ items.push(items[1]);items.splice(100,1);assert.equal(done(v),false);
+ const small=finishedNight(2);
+ small.state.marketHistory={day:night,plans:[{id:'available'}]};assert.equal(done(small),false);
+ delete small.state.marketHistory;
+ small.state.marketDiscovery={entry:{pending:[{retryAt:evening-1}]}};assert.equal(done(small),false);
 });

@@ -1,3 +1,7 @@
+import {runScheduledBatches,maybeDispatchChain} from './chain-dispatch.mjs';
+import {loadFormalCache} from './formal-cache.mjs';
+import {LIGHT_HISTORY_THROUGH,LIGHT_INDEX} from './publish-light-reports.mjs';
+let formalCache;
 import {checkpointDiagnostic} from './checkpoint-diagnostic.mjs';
 import {activateImagePolicy} from './image-policy.js';
 import {imageNotesOverlay} from './image-notes.mjs';
@@ -34,7 +38,7 @@ import {reportOverviews} from './report-overviews.mjs';
 import {applyRecordPolicy,deletedReportDays} from '../record-policy.js';
 import {siteCoverage} from '../coverage.js';
 import {mergeOwnership} from '../brand-ownership.js';
-import {dueActions,isSkippedReportDay,progressSnapshot,retryAfterAt} from './automation.mjs';
+import {dueActions,isSkippedReportDay,progressSnapshot,retryAfterAt,cycleCompletion} from './automation.mjs';
 import {createHash} from 'node:crypto';
 import {upgradeGlobalScope,nextDailyTime} from '../monitor-policy.js';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
@@ -75,15 +79,18 @@ const store=createGithubStore({repository:config.repository,branch:config.branch
 const github=store.request,file=store.readJSON,put=store.putJSON;
 const tavily=createTavilyBudget({request:github,branch:config.branch,apiKey:env.TAVILY_API_KEY});
 async function branch(){try{await github('/git/ref/heads/'+config.branch)}catch(e){if(e.status!==404)throw e;const main=await github('/git/ref/heads/main');await github('/git/refs','POST',{ref:'refs/heads/'+config.branch,sha:main.object.sha})}}
-function publicStatus(){const runs=vault.state.monitor.runs||[],last=runs.filter(r=>!r.running).at(-1),push=Object.entries(vault.delivery.pushes||{}).sort((a,b)=>b[0].localeCompare(a[0]))[0];const continuation=continuationInfo({enabled:true,policy:vault.state.monitor.reportPolicy,queryBudget:720,cooldownUntil:retryAfterAt(vault.state)?new Date(retryAfterAt(vault.state)).toISOString():null,todayScheduled:runs.filter(r=>r.trigger==='schedule')},vault.runtime);return {version:3,configured:true,browserPermissionCheck:vault.browserPermissionCheck||null,runtime:vault.runtime,updatedAt:new Date().toISOString(),runId:operation()==='images'?(vault.runtime?.runId||null):(env.GITHUB_RUN_ID||null),operations:vault.operationStatus||{},automation:{history:historySummary(vault),sourceHealth:['primary','rss','web'].map(source=>{const h=vault.state.searchProviders?.health?.[source]||{};return {source,lastSuccessAt:h.global?.lastSuccessAt||null,consecutive:h.global?.consecutive||0,errorKind:h.global?.kind||null,cooldownUntil:vault.state.searchProviders?.[source+'Until']||0,scopeCooling:Object.values(h.domains||{}).filter(d=>d.until>Date.now()).length}}),coverage:siteCoverage(vault.state.monitor.coverageScopes?.[continuation.day]||[],vault.state.monitor,continuation.day),cooldownUntil:retryAfterAt(vault.state)?new Date(retryAfterAt(vault.state)).toISOString():null,progress:progressSnapshot(vault.state),visual:vault.state.visualSummary||null,urlChecks:vault.state.urlCheckSummary||null,baseUpdates:baseStatusSummary(vault,env.FEISHU_BASE_STATUS_WEBHOOK),lastSuccessAt:vault.state.lastSuccess||null,todayScheduled:(vault.state.monitor.runs||[]).filter(r=>r.trigger==='schedule'&&r.reportDay===continuation.day).map(r=>({reportDay:r.reportDay,startedAt:r.startedAt,endedAt:r.endedAt,attempted:r.attempted,planned:r.planned,cancelled:!!r.cancelled})),enabled:true,engine:'github-actions',timezone:'Asia/Shanghai',policy:vault.state.monitor.reportPolicy,cycle:cycleAt(),searchTime:'18:00',cutoffTime:'09:20',pushTime:'09:30',nextSearchAt:continuation.nextAttemptAt,continuation,nextPushAt:nextDailyTime(9.5),queryBudget:720,batchBudget:60,platformCount:vault.state.config.platforms.length,marketCount:vault.state.config.regions.length,lastRun:last?{at:last.startedAt,trigger:last.trigger,success:last.success,failed:last.failed,attempted:last.attempted}:null,archive:{paused:true,provider:'feishu',removedDays:Object.keys(vault.delivery.removedReportPages||{}),configured:false,checkedAt:vault.delivery.notionCheckedAt,lastSyncedAt:vault.delivery.lastSyncedAt,error:vault.delivery.archiveError||'',synced:Object.values(vault.delivery.receipts||{}).filter(r=>r.status==='synced').length,formalReports:Object.entries(vault.state.monitor.formalReports||{}).map(([day,r])=>({day,status:r.status,checksum:r.checksum,publishedAt:r.publishedAt,generatedAt:r.generatedAt}))},base:{...baseReviewStatus(vault,env.FEISHU_BASE_REVIEW_WEBHOOK||false),nativeWorkflow:{protocol:'fjd-workflow-v1',enabled:workflowBridge.state()},attachmentConfigured:!!(baseAppCredentials(env).appId&&baseAppCredentials(env).appSecret),previewMode:env.FEISHU_BASE_PREVIEW_MODE==='url'?'url':null,receipts:baseReviewReceipts(vault)},bot:{enabled:config.feishuNotifications!==false&&!(typeof env==='object'&&env?.FJD_UPSTREAM_BOT_PAUSED==='true'),kind:'custom-webhook',canReceive:false,canReply:false,configured:!!vault.delivery.botConfigured,error:vault.delivery.botError||'',lastPush:push?{day:push[0],...push[1]}:null,lastTest:vault.delivery.lastTest||null}}};}
+function publicStatus(){const runs=vault.state.monitor.runs||[],last=runs.filter(r=>!r.running).at(-1),push=Object.entries(vault.delivery.pushes||{}).sort((a,b)=>b[0].localeCompare(a[0]))[0];const continuation=continuationInfo({enabled:true,policy:vault.state.monitor.reportPolicy,queryBudget:720,cooldownUntil:retryAfterAt(vault.state)?new Date(retryAfterAt(vault.state)).toISOString():null,todayScheduled:runs.filter(r=>r.trigger==='schedule')},vault.runtime);
+ const completion=vault.state.searchQuota?cycleCompletion(vault,continuation.day):{cycleComplete:false};
+ Object.assign(continuation,completion);
+ return {version:3,configured:true,browserPermissionCheck:vault.browserPermissionCheck||null,runtime:{...vault.runtime,chain:undefined},updatedAt:new Date().toISOString(),runId:operation()==='images'?(vault.runtime?.runId||null):(env.GITHUB_RUN_ID||null),operations:vault.operationStatus||{},automation:{history:historySummary(vault),sourceHealth:['primary','rss','web'].map(source=>{const h=vault.state.searchProviders?.health?.[source]||{};return {source,lastSuccessAt:h.global?.lastSuccessAt||null,consecutive:h.global?.consecutive||0,errorKind:h.global?.kind||null,cooldownUntil:vault.state.searchProviders?.[source+'Until']||0,scopeCooling:Object.values(h.domains||{}).filter(d=>d.until>Date.now()).length}}),coverage:siteCoverage(vault.state.monitor.coverageScopes?.[continuation.day]||[],vault.state.monitor,continuation.day,{siteStats:vault.state.siteStats,quota:vault.state.searchQuota}),cooldownUntil:retryAfterAt(vault.state)?new Date(retryAfterAt(vault.state)).toISOString():null,progress:progressSnapshot(vault.state),visual:vault.state.visualSummary||null,urlChecks:vault.state.urlCheckSummary||null,baseUpdates:baseStatusSummary(vault,env.FEISHU_BASE_STATUS_WEBHOOK),lastSuccessAt:vault.state.lastSuccess||null,todayScheduled:(vault.state.monitor.runs||[]).filter(r=>r.trigger==='schedule'&&r.reportDay===continuation.day).map(r=>({reportDay:r.reportDay,startedAt:r.startedAt,endedAt:r.endedAt,attempted:r.attempted,planned:r.planned,cancelled:!!r.cancelled})),enabled:true,engine:'github-actions',timezone:'Asia/Shanghai',policy:vault.state.monitor.reportPolicy,cycle:cycleAt(),searchTime:'18:00',cutoffTime:'09:20',pushTime:'09:30',nextSearchAt:continuation.nextAttemptAt,continuation,nextPushAt:nextDailyTime(9.5),queryBudget:720,batchBudget:60,platformCount:vault.state.config.platforms.length,marketCount:vault.state.config.regions.length,lastRun:last?{at:last.startedAt,trigger:last.trigger,success:last.success,pending:last.pending||0,failed:last.failed,attempted:last.attempted}:null,archive:{paused:true,provider:'feishu',removedDays:Object.keys(vault.delivery.removedReportPages||{}),configured:false,checkedAt:vault.delivery.notionCheckedAt,lastSyncedAt:vault.delivery.lastSyncedAt,error:vault.delivery.archiveError||'',synced:Object.values(vault.delivery.receipts||{}).filter(r=>r.status==='synced').length,formalReports:Object.entries(vault.state.monitor.formalReports||{}).map(([day,r])=>({day,status:r.status,checksum:r.checksum,publishedAt:r.publishedAt,generatedAt:r.generatedAt}))},base:{...baseReviewStatus(vault,env.FEISHU_BASE_REVIEW_WEBHOOK||false),nativeWorkflow:{protocol:'fjd-workflow-v1',enabled:workflowBridge.state()},attachmentConfigured:!!(baseAppCredentials(env).appId&&baseAppCredentials(env).appSecret),previewMode:env.FEISHU_BASE_PREVIEW_MODE==='url'?'url':null,receipts:baseReviewReceipts(vault)},bot:{enabled:config.feishuNotifications!==false&&!(typeof env==='object'&&env?.FJD_UPSTREAM_BOT_PAUSED==='true'),kind:'custom-webhook',canReceive:false,canReply:false,configured:!!vault.delivery.botConfigured,error:vault.delivery.botError||'',lastPush:push?{day:push[0],...push[1]}:null,lastTest:vault.delivery.lastTest||null}}};}
 function baseDeliveryOptions(){return {workflowBridge,baseApi:feishuBaseApi(baseAppCredentials(env)),evidenceLoader:evidenceStore(vault,{password,read:file,write:put}).load,previewMode:'url',displayPolicy:'single-image-link',deferUpload:false}}
-function dashboard(){return {version:2,baseReviewReceipts:baseReviewReceipts(vault),state:migrationState(vault.state),ready:true,publicUrl:config.notionPublicUrl,lastError:vault.lastError||'',archiveError:vault.delivery.archiveError||'',notionConfigured:vault.delivery.notionConfigured,notionCheckedAt:vault.delivery.notionCheckedAt,lastSyncedAt:vault.delivery.lastSyncedAt,botConfigured:vault.delivery.botConfigured,botError:vault.delivery.botError||'',pushes:vault.delivery.pushes||{},pushStatus:vault.delivery.pushStatus||'',runtime:vault.runtime,revision:vault.revision}}
+function dashboard(){return {version:2,baseReviewReceipts:baseReviewReceipts(vault),state:migrationState(vault.state),ready:true,publicUrl:config.notionPublicUrl,lastError:vault.lastError||'',archiveError:vault.delivery.archiveError||'',notionConfigured:vault.delivery.notionConfigured,notionCheckedAt:vault.delivery.notionCheckedAt,lastSyncedAt:vault.delivery.lastSyncedAt,botConfigured:vault.delivery.botConfigured,botError:vault.delivery.botError||'',pushes:vault.delivery.pushes||{},pushStatus:vault.delivery.pushStatus||'',runtime:{...vault.runtime,chain:undefined},revision:vault.revision}}
 async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false,verify=false,historyOnly=false,pageEvidence=false,independent=false,caller='other'}={}){
  if(saveBlocked)throw saveBlocked;
  let stage='prepare',primarySave='not-attempted';
  try{
  const useIncremental=(incremental===true||(imagesOnly&&!verify)||(progressOnly&&(caller==='python-ack'||caller==='report-before-delivery'||caller==='report-after-delivery')))&&typeof buildIncrementalCheckpoint==='function';
- const skipDraftRefresh=useIncremental&&['startup','scan-start','scan-batch','stage-batch','python-ack','report-after-delivery'].includes(caller);
+ const skipDraftRefresh=useIncremental&&['startup','scan-start','scan-batch','stage-batch','python-ack','report-after-delivery','chain-dispatch'].includes(caller);
  if(!imagesOnly){applyRecordPolicy(vault.state);refreshPriorities(vault.state);syncFormalReceipts(vault);if(!skipDraftRefresh)updateCycleDraft(vault.state);}
  if(imagesOnly&&pageEvidence)updateCycleDraft(vault.state);
  if(vault.integrationPolicy?.historyNative&&historyWriterMode(config)==='native'&&!historyOnly)queueHistory(vault);
@@ -170,6 +177,7 @@ async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false
  }
  stage='public-project';
  if(!progressOnly&&!useIncremental){
+  if(typeof formalCache!=='undefined'&&formalCache?.pending)await formalCache.hydrate();
   const publicSnapshot=publicFeed(vault.state,{revision:vault.revision,receipts:vault.delivery.receipts,refresh:!imagesOnly});
   const publicStablePayload=hasDigest?{...publicSnapshot,revision:0,updatedAt:''}:null;
   nextPublicDigest=hasDigest?canonicalDigest(publicStablePayload):null;
@@ -207,7 +215,7 @@ async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false
   // replace an existing monitor/receipt status with the generic empty fallback.
   if(!independent){
    vault.runtime={...vault.runtime,phase:'failed',persistence:'unconfirmed',...(diag?{checkpointDiagnostic:diag}:{}),lastError:'保存未确认，停止后续查询；下次从远端确认版本恢复'};
-   try{await put('status.json',{...(lastConfirmedStatus||{version:3,configured:true}),updatedAt:new Date().toISOString(),runtime:vault.runtime})}catch{}
+   try{await put('status.json',{...(lastConfirmedStatus||{version:3,configured:true}),updatedAt:new Date().toISOString(),runtime:{...vault.runtime,chain:undefined}})}catch{}
   }
   throw e;
  }
@@ -353,16 +361,28 @@ async function main(){
   const formalFiles=(await store.listFiles(FORMAL_REPORT_PREFIX)).filter(p=>parseFormalReportDay(p)).sort();
   vault.state.monitor||={observations:[],reviews:[],runs:[],checks:[],updateChain:[],known:{}};
   vault.state.monitor.formalReports||={};
-  for(const path of formalFiles){
-   const day=parseFormalReportDay(path);
-   const savedFormal=await file(path);
-   if(!savedFormal?.value)continue;
-   const report=await unsealExternalFormalReport(savedFormal.value,password);
-   if(report.day!==day)throw Error('外部正式日报归属日与路径不一致');
-   verifyFormal(report);
-   externalFormalDays.add(day);
-   if(!vault.state.monitor.formalReports[day])vault.state.monitor.formalReports[day]=report;
+  // The native history writer verifies the whole sealed cohort on every checkpoint.
+  const needsHistoryBodies=historyWriterMode(config)==='native'&&config.feishuHistoryNative===true;
+  const m=vault.state.monitor,light=['auto','schedule'].includes(op)&&cycleAt().active&&!env.FJD_PAYLOAD&&!needsHistoryBodies;
+  const required=new Set(Object.keys(m.reportDrafts||{}).filter(d=>!m.externalFormalRefs?.[d]));
+  const indexed=new Map();
+  if(light){
+   const index=(await file(LIGHT_INDEX))?.value;
+   for(const r of index?.reports||[])if(r.complete&&r.status==='complete')indexed.set(r.report_day,r.formalChecksum);
+   for(const path of formalFiles){
+    const d=parseFormalReportDay(path);
+    if(d>LIGHT_HISTORY_THROUGH&&indexed.get(d)!==m.externalFormalRefs?.[d]?.checksum)required.add(d);
+   }
   }
+  formalCache=await loadFormalCache({paths:formalFiles,day:bjDay(),light,required,refs:m.externalFormalRefs,
+   load:async path=>{
+    const savedFormal=await file(path);
+    if(!savedFormal?.value)throw Error('外部正式日报缺失');
+    return unsealExternalFormalReport(savedFormal.value,password);
+   },verify:verifyFormal});
+  for(const day of Object.keys(formalCache.reports))externalFormalDays.add(day);
+  Object.assign(formalCache.reports,m.formalReports);
+  m.formalReports=formalCache.reports;
   reconcileFormalReportRefs(vault.state.monitor.formalReports,vault.state.monitor.externalFormalRefs);
  }
  const skipDraftDay=day=>deletedReportDays.includes(day)||isSkippedReportDay(day,config.skippedReportRanges||[]);
@@ -608,9 +628,12 @@ async function main(){
  if(payload.config){const scope=value=>JSON.stringify({config:Object.fromEntries(['regions','platforms','intent','models','exclude','broad','languageTerms','platformTerritory'].map(k=>[k,value.config?.[k]])),selectedBrandIds:value.selectedBrandIds,customAliases:value.customAliases});if(scope(vault.state)!==scope(payload)){vault.state.cursor=0;vault.state.completed=[];}vault.state.config={...payload.config,platformTerritory:payload.config.platformTerritory??vault.state.config.platformTerritory??'all',brandOwnership:mergeOwnership(vault.state.config.brandOwnership,payload.config.brandOwnership)};vault.state.selectedBrandIds=payload.selectedBrandIds;vault.state.customAliases=payload.customAliases;}
  upgradeGlobalScope(vault.state);await configure(vault.state);
  vault.lastError='';
- vault.runtime={phase:'running',operation:op,currentSite:payload.site||null,startedAt:new Date().toISOString(),runId:env.GITHUB_RUN_ID||null,budget:budget.diagnostic()};await checkpoint({progressOnly:true,incremental:true,verify:true,caller:'startup'});
+ vault.runtime={phase:'running',operation:op,currentSite:payload.site||null,startedAt:new Date().toISOString(),runId:env.GITHUB_RUN_ID||null,budget:budget.diagnostic()};
+ if(vault.state.searchChain)vault.runtime.chain=vault.state.searchChain;
+ let scanSummary;
+ await checkpoint({progressOnly:true,incremental:true,verify:true,caller:'startup'});
  try{
-   const due=dueActions(vault,new Date(),{skippedRanges:config.skippedReportRanges||[]}),publishDay=due.digestDay;
+   const due=dueActions(vault,new Date(),{skippedRanges:config.skippedReportRanges||[],chainEvent:op==='auto'&&env.GITHUB_EVENT_NAME==='workflow_dispatch'&&!/^(true|1|yes)$/i.test(env.FJD_CHAIN_DISPATCH_DISABLED||'')}),publishDay=due.digestDay;
    const reportSave=({caller='other'}={})=>checkpoint({progressOnly:true,caller});
    // Existing sent reports can repair only their text index on natural re-entry.
    // This precedes all unrelated business delivery and public bulk snapshots.
@@ -626,8 +649,23 @@ async function main(){
    const incrementalSave=({caller='stage-batch'}={})=>checkpoint({progressOnly:true,incremental:true,verify:caller==='python-ack',caller});
    await deliverBaseReviews(vault,{...baseDeliveryOptions(),webhook:env.FEISHU_BASE_REVIEW_WEBHOOK,checkpoint:()=>incrementalSave({caller:'stage-batch'})});
    if(['scan','site-retry','verify'].includes(op)||(['auto','schedule'].includes(op)&&due.scan)){
-    const already=false;let lastSiteStatusAt=0;
-    if(op!=='schedule'||!already){budget.require('scan',4*60000);const run=await scan(vault.state,{tavily,budget:['auto','schedule'].includes(op)?due.budget:op==='verify'?8:60,trigger:['auto','schedule'].includes(op)?'schedule':op==='site-retry'?'site-retry':payload.watchOnly?'watch':'manual',site:op==='site-retry'?payload.site:null,watchOnly:!!payload.watchOnly,maxDurationMs:budget.slice(10*60000),checkpoint,checkpointInterval:15,siteUrl:config.siteUrl,onSite:async site=>{vault.runtime.currentSite=site;const nowMs=Date.now();vault.runtime.siteUpdatedAt=new Date(nowMs).toISOString();if(nowMs-lastSiteStatusAt>=90000){lastSiteStatusAt=nowMs;await put('status.json',publicStatus());}}});console.log('实际检索：'+run.attempted+' 条查询；成功 '+run.success+'；失败 '+run.failed+'；新增 '+run.added);vault.runtime.warning=run.failed?'部分查询失败，原因已保留在日报和检索日志。':'';}
+    const automatic=['auto','schedule'].includes(op);
+    let lastSiteStatusAt=0;
+    const scanBatch=async({limit,maxDurationMs})=>{
+     budget.require('scan',4*60000);
+     const run=await scan(vault.state,{tavily,budget:limit,trigger:automatic?'schedule':op==='site-retry'?'site-retry':payload.watchOnly?'watch':'manual',
+      site:op==='site-retry'?payload.site:null,watchOnly:!!payload.watchOnly,maxDurationMs,checkpoint,checkpointInterval:15,siteUrl:config.siteUrl,
+      onSite:async site=>{
+       vault.runtime.currentSite=site;
+       const nowMs=Date.now();vault.runtime.siteUpdatedAt=new Date(nowMs).toISOString();
+       if(nowMs-lastSiteStatusAt>=90000){lastSiteStatusAt=nowMs;await put('status.json',publicStatus());}
+      }});
+     console.log('实际检索：'+run.attempted+' 条查询；成功 '+run.success+'；待续查 '+(run.pending||0)+'；失败 '+run.failed+'；新增 '+run.added);
+     if(run.failed)vault.runtime.warning='部分查询失败，原因已保留在日报和检索日志。';
+     return run;
+    };
+    if(automatic)scanSummary=await runScheduledBatches({vault,due,budget,scanBatch,checkpoint,saveBlocked:()=>saveBlocked});
+    else await scanBatch({limit:op==='verify'?8:60,maxDurationMs:budget.slice(10*60000)});
    }
    if(!['check','authorize','digest','test-digest'].includes(op)&&!(op==='auto'&&(!due.scan||Date.now()>Date.parse(due.cycle.cutoffAt)-4*60000))){
     budget.require('images',5*60000);vault.runtime.currentSite=null;vault.runtime.stage='images';await checkpoint({progressOnly:true,incremental:true,caller:'stage-batch'});
@@ -659,6 +697,11 @@ async function main(){
    else if(!vault.lastError&&!vault.runtime.deferredStage&&!vault.delivery.archiveError&&!vault.delivery.botError)vault.runtime.phase='ready';
    await put('status.json',publicStatus());
   }else if(vault.runtime.textExport?.status==='unconfirmed')process.exitCode=1;
+  if(scanSummary&&!saveBlocked&&vault.runtime.textExport?.status!=='unconfirmed'){
+   const result=await maybeDispatchChain({vault,op,env,budget,summary:scanSummary,tavilyRemaining:tavily.summary().remaining||0,
+    saveBlocked:()=>saveBlocked,checkpoint,request:github});
+   console.info('[search-chain]',result.reason);
+  }
  }
  // Bulk public/dashboard snapshot is secondary; no external delivery in this tail.
  if(!budget.allow(3*60000)){
@@ -674,7 +717,11 @@ async function main(){
  }else{
   try{
    const feed=publicFeed(vault.state,{revision:vault.revision,receipts:vault.delivery.receipts});
-   const published=await publishWebSnapshot({repository:config.repository,token:env.GITHUB_TOKEN,feed,status:publicStatus(),minIntervalMs:op==='auto'?12*3600*1000:0});
+   const published=await publishWebSnapshot({repository:config.repository,token:env.GITHUB_TOKEN,feed,status:publicStatus(),minIntervalMs:op==='auto'?12*3600*1000:0,
+     prepareFull:typeof formalCache!=='undefined'&&formalCache?.pending?async target=>{
+      await formalCache.hydrate();
+      target.monitor.formalReports=formalTextFeed(vault.state).monitor.formalReports;
+     }:undefined});
    console.log(published?.skipped?('网站公开快照已跳过（'+published.reason+'）'):'网站公开快照已发布；等待 Pages 更新生效');
   }catch(error){console.warn('网站快照发布待重试；云端原台账与 Notion 归档保留：'+(error.status?'HTTP '+error.status:'网络或版本响应未确认'));}
  }

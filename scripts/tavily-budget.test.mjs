@@ -29,7 +29,10 @@ function ledger(day='2026-12-31',used=0) {
   assert.equal(body.branch,'data-cloud');
   if((body.sha??null)!==sha)throw Object.assign(Error('conflict'),{status:409});
   value=JSON.parse(Buffer.from(body.content,'base64'));
-  assert.deepEqual(Object.keys(value).sort(),['day','used','version']);
+  assert.equal(value.version,2);
+  assert.ok(value.usedToday > 0 && value.usedToday <= value.dailyCap);
+  assert.ok(value.usedInCycle > 0 && value.usedInCycle <= value.cycleLimit);
+  assert.ok(value.monthUsed <= 1000);
   assert.equal(JSON.stringify(body).includes(secret),false);
   sha='revision-'+(++writes);
   return {content:{sha},commit:{sha}};
@@ -37,14 +40,14 @@ function ledger(day='2026-12-31',used=0) {
  return {request,read:()=>value,writes:()=>writes};
 }
 function meter(db,extra={}) {
- return createTavilyBudget({apiKey:secret,branch:'data-cloud',clock:()=>start,request:db.request,
+ return createTavilyBudget({apiKey:secret,branch:'data-cloud',clock:()=>start,request:db.request,capOverride:30,
   fetcher:async(url,opts)=>{
    assert.equal(url,'https://api.tavily.com/usage');
    assert.equal(opts.headers.Authorization,'Bearer '+secret);
    return {ok:true,json:async()=>({account:allowed,key:{usage:0,limit:null}})};
   },...extra});
 }
-test('two independent jobs share 30 actual basic calls, then use free search across remaining sites',async()=>{
+test('two independent jobs share a reduced 30-call limit, then use free search across remaining sites',async()=>{
  const db=ledger(),state={},items=[];let primary=0,backup=0;
  for(let batch=0;batch<2;batch++){
   const tavily=meter(db);
@@ -53,7 +56,7 @@ test('two independent jobs share 30 actual basic calls, then use free search acr
    const found=await cloudSearch(p,{state,now:start,tavily,fetcher:async(url,init)=>{
     if(url===host){
      primary++;
-     assert.equal(db.read().used,primary);
+     assert.equal(db.read().usedToday,primary);
      assert.equal(init.headers.Authorization,'Bearer '+secret);
      assert.equal(init.headers['X-Tavily-Access-Mode'],undefined);
      const body=JSON.parse(init.body);
@@ -69,12 +72,13 @@ test('two independent jobs share 30 actual basic calls, then use free search acr
   }
  }
  assert.equal(primary,30);assert.equal(backup,10);
- assert.equal(db.writes(),30);assert.equal(DAILY_LIMIT*31,930);
+ assert.equal(db.writes(),30);assert.equal(DAILY_LIMIT,35);
+ assert.equal(db.read().dailyCap,30);
  assert.equal(searchDiagnostics(items).primary.outcomes['quota-skip'],10);
  assert.equal(items.filter(r=>r.outcome==='hit').length,10);
  assert.ok(!JSON.stringify({items,state}).includes(secret));
 });
-test('daily slots roll at Beijing midnight, not the report boundary, including year change',async()=>{
+test('a booking before 18:00 binds the same calendar day but not the next overnight cycle after midnight',async()=>{
  const db=ledger('2026-12-31',29);let now=start-1000,called=0;
  const b=meter(db,{clock:()=>now});
  const take=()=>b.search(host,basic,async()=>{called++;return reply()});
@@ -83,14 +87,15 @@ test('daily slots roll at Beijing midnight, not the report boundary, including y
  now=Date.parse('2026-12-31T15:59:59Z');
  await assert.rejects(take(),{reason:'daily-limit'});
  now+=1000;await take();
- assert.deepEqual(db.read(),{version:1,day:'2027-01-01',used:1});assert.equal(called,2);
+ assert.equal(db.read().day,'2027-01-01');assert.equal(db.read().usedToday,1);
+ assert.equal(db.read().usedInCycle,1);assert.equal(called,2);
 });
 test('two workers racing for the last slot cannot both send, nor can a restarted job reuse it',async()=>{
  const db=ledger('2026-12-31',29);let calls=0;
  const make=()=>meter(db).search(host,basic,async()=>{calls++;throw Error('response lost')});
  await Promise.allSettled([make(),make()]);
  await assert.rejects(make(),{reason:'daily-limit'});
- assert.equal(calls,1);assert.equal(db.read().used,30);
+ assert.equal(calls,1);assert.equal(db.read().usedToday,30);
 });
 test('low account and key balances bind before the daily limit',async()=>{
  for(const [plan_usage,limit] of [[999,null],[50,6]]){
@@ -138,7 +143,7 @@ test('same site uses free search on repeat, known free hits get priority, 429 sw
  assert.equal(limited.sourceTrace[0].httpStatus,'http-429');assert.equal(limited.outcome,'hit');
  assert.equal(called,2);assert.equal(db.writes(),2);
 });
-test('off-site RSS retries a single brand, then independent HTML. No wrong-domain or verification-page successes',async()=>{
+test('off-site RSS immediately tries independent HTML. No wrong-domain or verification-page successes',async()=>{
  const tavily=meter(ledger('2026-12-31',30)),state={};const queries=[];
  for(let i=0;i<3;i++){
   const p=example(i);
@@ -147,7 +152,7 @@ test('off-site RSS retries a single brand, then independent HTML. No wrong-domai
    queries.push(new URL(url).searchParams.get('q'));return off();
   }});
   assert.equal(r.outcome,'hit');assert.match(r.provider,/DuckDuckGo/);
-  assert.ok(queries.at(-1).includes('site:'+p.domain));assert.ok(!queries.at(-1).includes('Sveaverken'));
+  assert.ok(queries.at(-1).includes('site:'+p.domain));assert.equal(queries.length,i+1);
  }
  const calls=[];
  await assert.rejects(cloudSearch(example(4),{tavily,state,now:start,fetcher:async url=>{

@@ -143,7 +143,7 @@ export async function snapshotBytesAsync(feed,status){
  gzip.end();
  return done;
 }
-export async function publishWebSnapshot({repository,token,feed,status,deadline=Infinity,store=null,pagesBuilder=requestPagesBuild,force=false,minIntervalMs=0,now=Date.now}){
+export async function publishWebSnapshot({repository,token,feed,status,deadline=Infinity,store=null,pagesBuilder=requestPagesBuild,force=false,minIntervalMs=0,now=Date.now,prepareFull}){
  const target=store||createGithubStore({repository,branch:'main',token,deadline});
  const feedDigest=snapshotBusinessDigest(feed);
  const coreDigest=snapshotCoreDigest(feed);
@@ -158,6 +158,10 @@ export async function publishWebSnapshot({repository,token,feed,status,deadline=
     return {skipped:true,reason:'throttled-background-churn',feedDigest,coreDigest};
    }
   }
+ }
+ if(prepareFull){
+  await prepareFull(feed);
+  if(snapshotBusinessDigest(feed)!==feedDigest||snapshotCoreDigest(feed)!==coreDigest)throw Error('历史正文回载状态发生变化，取消快照发布');
  }
  const bytes=await snapshotBytesAsync(feed,status);
  const meta={version:1,feedDigest,coreDigest,revision:feed.revision??null,updatedAt:feed.updatedAt??null,byteLength:bytes.length};
