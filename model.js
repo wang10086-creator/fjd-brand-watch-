@@ -24,8 +24,19 @@ export function planLanguages(p,c,registry,mode='relevant'){
  const selected=platformLanguages;
  return [...new Set([...selected,...local,'en',...(record?.regionalSupplementLanguages||[])])].map(language=>({language,platformVerified:platformLanguages.includes(language),regional:local.includes(language),sourceUrl:record?.sourceUrl||'',subset:record?.verification==='verified_observed_subset'}));
 }
+const firstAliases=['fjdynamics','fj dynamics','丰疆智能','fjd trion'];
+export function prioritizedAliases(aliases){
+ const unique=new Map();
+ for(const a of aliases||[]){
+  const term=String(a).trim(),id=term.toLowerCase();
+  if(term&&!unique.has(id))unique.set(id,term);
+ }
+ const priority=new Set(firstAliases);
+ return [...firstAliases.map(k=>unique.get(k)).filter(Boolean),
+  ...[...unique].filter(([k])=>!priority.has(k)).map(([,v])=>v)];
+}
 export function buildPlans(config,registry,at=Date.now()){
- const allAliases=(config.aliases||[]).map(String).map(x=>x.trim()).filter(Boolean);if(!allAliases.length)return [];
+ const allAliases=prioritizedAliases(config.aliases);if(!allAliases.length)return [];
  const groups=Array.from({length:Math.ceil(allAliases.length/5)},(_,i)=>allAliases.slice(i*5,i*5+5));
  const allowed=new Set(config.platforms||[]),selectedPlatforms=platforms.filter(x=>allowed.has(x.id)),prepared=new Map();
  for(const country of [...new Set(config.regions||[])].filter(c=>marketData[c]))prepared.set(country,selectedPlatforms.filter(p=>p.globalDomain||p.kind==='dealer'||p.markets[country]).map(p=>({p,langs:planLanguages(p,country,registry)})));
@@ -56,7 +67,7 @@ export function buildPlans(config,registry,at=Date.now()){
  // Identical index requests do not gain regional coverage by being sent again.
 
  // Round-robin sources: a large global marketplace cannot monopolize the first session.
- const buckets=new Map();for(const p of unique.values()){if(!buckets.has(p.platform))buckets.set(p.platform,[]);buckets.get(p.platform).push(p);}
+ const buckets=new Map();for(const p of unique.values()){const site=p.platform+'|'+(p.domain||'');if(!buckets.has(site))buckets.set(site,[]);buckets.get(site).push(p);}
  const result=[];for(let i=0;result.length<unique.size;i++)for(const bucket of buckets.values())if(bucket[i])result.push(bucket[i]);
  return result;
 }

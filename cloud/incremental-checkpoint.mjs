@@ -19,11 +19,12 @@ export const parseFormalReportDay=path=>{
 const OMITTED_DELIVERY_BODIES=new Set(['formalReports','events','reportOverviews','testOverviews']);
 const CURSOR_FIELDS=[
  'cursor','watchCursor','siteCursors','completed','lastAttempt','lastSuccess',
+ 'siteStats','continuationCursor','searchCooldownUntil','searchChain','searchQuota',
  'queryRotation','searchProviders','marketDiscovery','marketHistory',
  'urlCheckQueue','urlCheckSummary','visualSummary','removedRecordKeys','cloudRevision',
  'imagePolicy'
 ];
-const CURSOR_MAP_FIELDS=new Set(['queryRotation','marketDiscovery','marketHistory','siteCursors']);
+const CURSOR_MAP_FIELDS=new Set(['siteStats','queryRotation','marketDiscovery','marketHistory','siteCursors']);
 const DELIVERY_MAP_KEYS=new Set([
  'pushes','testPushes','receipts','formalReceipts','publicationReceipts',
  'pages','layoutBlocks','reportLayouts','removedReportPages','removedReportCharts','formalCharts'

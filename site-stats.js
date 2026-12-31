@@ -1,0 +1,127 @@
+// Operational telemetry only. Never insert projections into an already sealed report.
+import {addDay} from './report-cycle.js';
+const keyOf = x => x.platform+'|'+(x.domain||x.plan?.domain||'');
+const confirmed = t => t.called === true && ['hit','zero'].includes(t.outcome);
+const traces = i => i.sourceTrace || [];
+const time = value => typeof value === 'number' ? value : Date.parse(value||'') || 0;
+export const SEARCH_STATES = [
+ 'unattempted','deferred_no_request','request_failed','scope_unverified','confirmed_zero',
+ 'confirmed_hit','detail_pending','detail_verified','rate_limited','long_unavailable'
+];
+export function indexConfirmed(i){
+ if(i.plan?.watchUrl || i.plan?.historicalEntry || i.plan?.continuationKey || i.noRequest) return false;
+ if(traces(i).length) return traces(i).some(confirmed);
+ // Legacy continuation records are not evidence of a fresh index response.
+ return !/详情续查|历史电商/.test(i.provider||'') &&
+   (i.status==='成功'||(i.status==='待续查' && /Tavily|Bing|DuckDuckGo/.test(i.provider||'')));
+}
+export function searchState(i){
+ if(i.noRequest)return 'deferred_no_request';
+ if(i.status==='待续查')return 'detail_pending';
+ if(i.status==='成功')return i.marketDiscovery?.applied&&i.marketDiscovery.complete&&i.marketDiscovery.requests>0&&i.detailVerified!==false
+   ? 'detail_verified':i.retainedCount?'confirmed_hit':'confirmed_zero';
+ if(i.errorCode==='scope-unverified'||traces(i).some(t=>t.outcome==='scope-unverified'))return 'scope_unverified';
+ if(i.errorCode===429||traces(i).some(t=>t.httpStatus==='http-429'))return 'rate_limited';
+ return 'request_failed';
+}
+const fresh=()=>({lastAttemptAt:null,lastIndexConfirmedAt:null,lastCleanSuccessAt:null,lastTavilyAt:null,
+ lastTavilyCycleDay:null,lastContinuationCycleDay:null,consecutiveIndexFailures:0,consecutiveDetailFailures:0,
+ detailQuarantineUntil:0,lastDetailProbeAt:null});
+export function recordSite(state,i,day){
+ if(i.plan?.watchUrl||i.noRequest||!i.at||!['成功','失败','待续查'].includes(i.status))return;
+ const row=(state.siteStats||={})[keyOf(i)]??=fresh();
+ const n=time(i.at);
+ if(n<time(row.lastAttemptAt))return;
+ row.lastAttemptAt=i.at;
+ const isDetail=i.plan?.continuationKey||i.plan?.historicalEntry||/详情续查|历史电商/.test(i.provider||'');
+ if(indexConfirmed(i)){row.lastIndexConfirmedAt=i.at;row.consecutiveIndexFailures=0;}
+ else if(!isDetail&&i.status==='失败') row.consecutiveIndexFailures=(row.consecutiveIndexFailures||0)+1;
+ if(i.status==='成功')row.lastCleanSuccessAt=i.at;
+ if(i.plan?.continuationKey||i.provider==='电商详情续查')row.lastContinuationCycleDay=day;
+ if(traces(i).some(t=>t.source==='primary'&&t.called)||(!traces(i).length&&/Tavily/.test(i.provider||''))){
+  row.lastTavilyAt=i.at;row.lastTavilyCycleDay=day;
+ }
+}
+export function initSiteStats(state,plans){
+ const {monitor:m}=state;
+ if(!state.siteStats){
+  state.siteStats={};
+  const days=new Set(),items=[];
+  for(const run of m.runs||[]){
+   for(const item of run.items||[]){
+    if(!item.at)continue;
+    days.add(run.reportDay+'|'+keyOf(item));
+    items.push([item,run.reportDay]);
+   }
+  }
+  for(const [day,r] of Object.entries(m.formalReports||{})){
+   for(const row of r.coverage?.rows||r.overview?.coverage?.rows||[]){
+    if(!row.attempted||!row.at||days.has(day+'|'+keyOf(row)))continue;
+    items.push([{...row,status:row.status||(row.success?'成功':row.pending?'待续查':'失败')},day]);
+   }
+  }
+  items.sort(([a],[b])=>time(a.at)-time(b.at));
+  for(const [i,day] of items)recordSite(state,i,day);
+ }
+ const keys=new Set(plans.map(keyOf));
+ for(const key of keys)state.siteStats[key]??=fresh();
+ return state.siteStats;
+}
+const ratio=(n,total)=>total?Number((n/total).toFixed(6)):0;
+export function projectCoverage(cov,monitor,{siteStats={},quota,now=Date.now()}={}){
+ const {day,total,rows}=cov,byKey=new Map(rows.map(s=>[s.key,s]));
+ const windows=[3,7,30].map(days=>({days,from:addDay(day,1-days),attempted:new Set(),index:new Set(),clean:new Set()}));
+ const sources={},longUnattempted=[],longUnconfirmed=[],deferred=new Set(),brands=new Map();
+ let attempts=0,keywords=0,completed=0,primaryCalls=0;
+ for(const run of monitor.runs||[]){
+  const d=run.reportDay;
+  if(!d||d>day||d<windows[2].from)continue;
+  if(d===day)for(const k of run.deferredSites||[])deferred.add(k);
+  for(const i of run.items||[]){
+   if(i.plan?.watchUrl||i.noRequest||!['成功','失败','待续查'].includes(i.status))continue;
+   const key=keyOf(i),s=byKey.get(key);if(!s)continue;
+   const ok=indexConfirmed(i);
+   for(const w of windows)if(d>=w.from){
+    w.attempted.add(key);if(ok)w.index.add(key);if(i.status==='成功')w.clean.add(key);
+   }
+   if(d!==day)continue;
+   attempts++;
+   if(ok)s.indexConfirmed=true;
+   if(!s.stateAt||time(s.stateAt)<=time(i.at)){s.searchState=searchState(i);s.stateAt=i.at;}
+   for(const t of traces(i)){
+    if(!['primary','rss','web'].includes(t.source)||!t.called)continue;
+    const src=sources[t.source]??={called:0,confirmed:0};
+    src.called++;if(confirmed(t))src.confirmed++;
+    if(t.source==='primary')primaryCalls++;
+   }
+   if(ok)for(const a of i.queriedAliases||[])brands.set(a,(brands.get(a)||0)+1);
+  }
+ }
+ const age=value=>time(value)?Math.max(0,Math.floor((now-time(value))/86400000)):null;
+ for(const s of rows){
+  const stat=siteStats[s.key]||{};
+  s.indexConfirmed=!!s.indexConfirmed;s.detailPending=s.pending>0;
+  s.cleanSuccess=!!s.success&&!s.pending;
+  s.daysSinceAttempt=age(stat.lastAttemptAt||s.at);
+  s.daysSinceIndex=age(stat.lastIndexConfirmedAt);s.daysSinceSuccess=age(stat.lastCleanSuccessAt||s.lastSuccessAt);
+  s.indexFailures=stat.consecutiveIndexFailures||0;s.detailFailures=stat.consecutiveDetailFailures||0;
+  if(s.daysSinceAttempt===null||s.daysSinceAttempt>=3)longUnattempted.push(s.key);
+  if(s.daysSinceIndex===null||s.daysSinceIndex>=30)longUnconfirmed.push(s.key);
+  if(!s.searchState)s.searchState=deferred.has(s.key)?'deferred_no_request':'unattempted';
+  if(s.indexFailures>=5&&!s.indexConfirmed&&!s.pending&&s.attempted)s.searchState='long_unavailable';
+  keywords+=s.keywordTotal;completed+=s.keywordCompleted;
+ }
+ for(const src of Object.values(sources))src.rate=ratio(src.confirmed,src.called);
+ const distinct=total-cov.unattempted,index=rows.filter(s=>s.indexConfirmed).length,clean=rows.filter(s=>s.cleanSuccess).length;
+ cov.indexConfirmed=index;cov.detailPending=rows.filter(s=>s.pending).length;
+ cov.rollingMetrics={
+  executionRate:ratio(distinct,total),indexRate:ratio(index,total),cleanRate:ratio(clean,total),
+  indexPerAttemptedSite:ratio(index,distinct),cleanSites:clean,
+  periods:windows.map(w=>({days:w.days,attempted:w.attempted.size,confirmed:w.index.size,success:w.clean.size,
+   executionRate:ratio(w.attempted.size,total),indexRate:ratio(w.index.size,total),successRate:ratio(w.clean.size,total)})),
+  longUnattempted,longUnconfirmed,sources,repeatRatio:ratio(Math.max(0,attempts-distinct),attempts),
+  quota:{primaryCalls,...Object.fromEntries(['day','month','dailyCap','usedToday','cycleDay','usedInCycle','cycleLimit','remaining','monthlyAvailable','monthUsed'].filter(k=>typeof quota?.[k]==='number'||/^\d{4}-\d\d(?:-\d\d)?$/.test(quota?.[k])).map(k=>[k,quota[k]]))},
+  combinations:{total:keywords,completed,rate:ratio(completed,keywords),distinctConfirmedAliases:brands.size}
+ };
+ return cov;
+}
