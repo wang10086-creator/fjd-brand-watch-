@@ -2769,3 +2769,40 @@ Full-budget tail & lossless delta hardening: guarded the tail `checkpoint()` in 
   4. `cloud/web-snapshot.mjs` (`snapshotBusinessDigest`, `coreRowForDigest`, `snapshotBytesAsync`, `publishWebSnapshot`), `cloud/lead-retention.mjs` (`compactRunRecord`), & `cloud/crypto.js`: stream JSON chunks into `zlib.createGzip()` and incremental SHA-256 hashing (preventing V8's `512 MiB` string limit), strip volatile repeat-hit fields from `coreRowForDigest`, eliminate double-cloning in `compactRunRecord`, and use native Node `Buffer` base64 conversion.
 - **Verification boundary**: Verified by new regression cases in `scripts/incremental-checkpoint.test.mjs`, existing `scripts/report-critical-path.test.mjs`, `scripts/public-feed.test.mjs`, `scripts/public-reading.test.mjs`, `scripts/page-change-checkpoint.test.mjs`, `scripts/repo-recovery.test.mjs`, `scripts/runner-business-budget.test.mjs`, `scripts/priority.test.mjs`, remote CI (`verify.yml`), followed by live `fjd-cloud.yml` slim rebaseline + `2026-12-27` downstream delivery verification.
 
+## 2026-12-31 — site coverage and bounded night scans
+
+Baseline `100e265c47e14fa1cbca9a43dabc6ab34466cbda`. The deployment boundary remains main, after independent review and approval. No production migration or replay is part of the regression run.
+
+### Execution and evidence
+
+- One entry is platform plus domain. Build the configured plans once per normalized configuration and interleave sites. Consolidate case and outer whitespace only, preserving every distinct term, explicit territory controls and required context. Language and market metadata do not prove trademark rights. A failed request never proves removal.
+- A batch reserves up to two watched URLs, two active history tasks and two exact-key detail continuations. Fill the other slots from sites missing an index request, oldest attempt first. A detail task alone does not consume that first request. After the first pass, retry only eligible failed sites after 20 minutes and at most once. Limit repeat slots to floor(site count / 19) including auxiliary checks. Stop when no useful work remains. An unsent request leaves the main cursor and attempt time unchanged.
+- Store site statistics and continuation cursor in the encrypted operational checkpoint. Restore absent history from recorded items and available formal coverage rows, with runs taking precedence per site and day. A continuation binds one keyword bucket per site per cycle. Delay unrequested URLs for 30 minutes. Failed URLs wait 2, 8, 24, 72, 168 then 336 hours. Five entirely failed continuations isolate a site for seven days. Keep the pending work until an eligible probe can resolve it.
+- Select the primary index separately across the remaining sites, including those beyond the first 60. Rank never-confirmed or never-served sites first, then oldest confirmation, oldest primary use, consecutive failures and site key. A permanent source failure can still prevent confirmation. A selected slot, outgoing request, confirmed empty response and verified detail are different events. A Bing scope mismatch cools that domain and moves on to a different source.
+- The public status coverage projection adds ten states and fourteen metric groups. These cover execution, confirmed index, clean completion, rolling 3/7/30 day unions, time since attempt and success, failure streaks, long gaps, unresolved index or clean success, source rates, repeats, free credit counters and combination coverage. A mixed success/pending day is not clean. The original four partitions remain based on success, failure, no attempt and pending-only in that order. Live projections never enter a historical checksum. Missing data is not proof of success.
+- Tavily requires a verified free plan and zero pay-as-you-go usage. Cache confirmed availability per key and calendar month for at most 15 minutes and deduct intervening reservations. Limit both Beijing calendar day and report cycle, also across year-end. The v2 ledger accepts v1 input conservatively. Each basic request reserves one credit using a conditional write with at most two 409 rereads. Unknown writes or responses are never refunded or replayed. This deliberately retains one commit per credit to avoid stranded batch reservations. The 35/day ceiling can leave credits unused in February. Never enable overage or share the account with a paid workload.
+
+### Scheduling and memory
+
+- Preflight evaluates actual Beijing time for all cron groups. During the first pass the overlap guard is three minutes. Read failures permit recovery. Completed daytime publication skips work only after checking both days and recovery flags.
+- At most three batches of 60 per 23-minute job. Keep ten seconds between batches and recheck time and save state. Dispatch at most six follow-ups on main, strictly before 09:05, only after an encrypted token and its commit have been verified. Consume the token before scanning. An uncertain POST waits for cron. Stop starting scans at 09:18, stop search at 09:20 and retain the 09:30 sealing watchdog. Cron and dispatch delivery times remain external dependencies.
+- Normal active scans can use authenticated published report references for older days. Load the latest three, unresolved, unindexed or inconsistent days in full. Hydrate and verify before full export. Historical verification, migration and native history writing retain full bodies. If trusted metadata is absent, prefer complete verification to a partial snapshot.
+- Keep all delivery pauses unchanged. Never publish tokens, API credentials or private review notes. Exercise the existing front-end, report, review and delivery fixtures offline. Live billing, access, production scheduling and outbound deliveries require separate observation after release.
+
+### Reproduction and rollback
+
+Use Node 24 in an isolated checkout with the baseline in a sibling directory. Run the dependency preparation in `.github/workflows/verify.yml` and then the following commands.
+
+```sh
+npm test
+python3 -m unittest discover -s cloud -p 'test_*.py'
+node scripts/coverage-replay.mjs ../coverage-base
+node --expose-gc scripts/coverage-benchmark.mjs baseline ../coverage-base
+node --expose-gc scripts/coverage-benchmark.mjs candidate . --hydrate
+```
+
+The replay uses 414 real site keys and synthetic outcomes. Compare identical fixture and scope digests for the two memory runs. The independent integration fixture interrupts the second batch and restores the verified checkpoint. Neither simulation estimates third-party availability.
+
+After approval, merge once, observe one full 18:00–09:30 cycle and verify publication, all partitions, monthly and cycle counters, and delivery receipts. To stop follow-ups, set repository variable `FJD_CHAIN_DISPATCH_DISABLED=true`. Use `FJD_TAVILY_DAILY_CAP_OVERRIDE=0` to disable the primary index. Overrides can only tighten limits. Do not restart a delivery with an uncertain receipt.
+
+To roll back from a fresh branch based on the deployed main, run `git revert --no-edit -m 1 "$MERGE_SHA"` for a merge commit or `git revert --no-edit "$SQUASH_SHA"` for a squash. Re-run verification and review the revert before integrating. Keep the encrypted history, append-only events and ledger intact. The old implementation rejects v2 and continues on free backups. Do not delete, zero or down-convert the ledger. Restore Tavily by redeploying the compatible reader with verified free-plan usage. A code revert cannot recall an already accepted dispatch or notification.

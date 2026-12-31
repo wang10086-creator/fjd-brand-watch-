@@ -37,6 +37,16 @@ export function prioritizedAliases(aliases){
 }
 export function buildPlans(config,registry,at=Date.now()){
  const allAliases=prioritizedAliases(config.aliases);if(!allAliases.length)return [];
+ // Keep the original territory constraints of every spelling. A stricter
+ // context requirement must survive consolidation of case variants.
+ const foldAlias=a=>String(a).trim().toLowerCase();
+ const spellings=new Map(allAliases.map(a=>[a,(config.aliases||[]).filter(t=>foldAlias(t)===foldAlias(a))]));
+ const rules=config.termRules||[];
+ const strict=allAliases.flatMap(a=>{
+  const r=rules.find(r=>r.requiresContext&&foldAlias(r.text)===foldAlias(a));
+  return r&&rules.find(x=>x.text===a)!==r?[{...r,text:a}]:[];
+ });
+ const termRules=strict.length?[...strict,...rules]:rules;
  const groups=Array.from({length:Math.ceil(allAliases.length/5)},(_,i)=>allAliases.slice(i*5,i*5+5));
  const allowed=new Set(config.platforms||[]),selectedPlatforms=platforms.filter(x=>allowed.has(x.id)),prepared=new Map();
  for(const country of [...new Set(config.regions||[])].filter(c=>marketData[c]))prepared.set(country,selectedPlatforms.filter(p=>p.globalDomain||p.kind==='dealer'||p.markets[country]).map(p=>({p,langs:planLanguages(p,country,registry)})));
@@ -45,8 +55,8 @@ export function buildPlans(config,registry,at=Date.now()){
  const unique=new Map(),termsCache=new Map();
  for(const aliases of groups){
   for(const [country,entries] of prepared){
-   const countryAliases=aliases.filter(a=>territoryAllows(a,country,config));if(!countryAliases.length)continue;
-   const aliasQuery='('+countryAliases.map(a=>{const r=config.termRules?.find(r=>r.text===a);return r?.requiresContext?'('+quote(a)+' ('+r.contextTerms.slice(0,8).map(quote).join(' OR ')+'))':quote(a)}).join(' OR ')+')';
+   const countryAliases=aliases.filter(a=>spellings.get(a).some(t=>territoryAllows(t,country,config)));if(!countryAliases.length)continue;
+   const aliasQuery='('+countryAliases.map(a=>{const r=termRules.find(r=>r.text===a);return r?.requiresContext?'('+quote(a)+' ('+r.contextTerms.slice(0,8).map(quote).join(' OR ')+'))':quote(a)}).join(' OR ')+')';
    for(const {p,langs} of entries){
    const domain=p.markets[country]||p.globalDomain||'';
    const planExcluded=[...new Set([...excluded,...platformExcludedTerms(p.id,domain,undefined,at)])];
@@ -59,7 +69,7 @@ export function buildPlans(config,registry,at=Date.now()){
     if(old){if(!old.countries.includes(country))old.countries.push(country);if(!old.languages.includes(language))old.languages.push(language);old.combinations++;continue;}
     const google='https://www.google.com/search?'+new URLSearchParams({q:query,gl:country.toLowerCase(),hl:language==='zh-Hant'?'zh-TW':language==='zh'?'zh-CN':language});
     const bing='https://www.bing.com/search?'+new URLSearchParams({q:query,setlang:language,cc:country});
-    unique.set(key,{id:'q:'+encodeURIComponent(key),country,platform:p.id,domain,language,query,models,excluded:planExcluded,keywords:[...countryAliases,...localized,...models],aliases:countryAliases,termRules:config.termRules||[],terms:localized,termTranslation:localized.length?'localized':'brand-only',searchUrl:google,bingUrl:bing,...lang,countries:[country],languages:[language],combinations:1});
+    unique.set(key,{id:'q:'+encodeURIComponent(key),country,platform:p.id,domain,language,query,models,excluded:planExcluded,keywords:[...countryAliases,...localized,...models],aliases:countryAliases,termRules,terms:localized,termTranslation:localized.length?'localized':'brand-only',searchUrl:google,bingUrl:bing,...lang,countries:[country],languages:[language],combinations:1});
    }
   }
  }

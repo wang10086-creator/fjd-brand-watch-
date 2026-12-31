@@ -12,7 +12,7 @@ import {planReviewBatch} from './review-reconciliation.js';
 import {aliasTerritories} from '../territory.js';
 import {selectContinuations,expandMarket} from './detail-queue.mjs';
 import {initSiteStats,recordSite} from '../site-stats.js';
-import {coverageQueue,siteCoverage,stageQueue,siteKey,tavilyPool} from '../coverage.js';
+import {coverageQueue,siteCoverage,stageQueue,siteKey,tavilyPool,repeatSlots,runnableBatch} from '../coverage.js';
 import {cooling} from './search-health.mjs';
 import {cloudSearch} from './search.mjs';
 import {readFile} from 'node:fs/promises';
@@ -63,16 +63,21 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
  const key=site?site.platform+'|'+(site.domain||''):null;
  const count=site?0:watchOnly?Math.min(budget,pinned.length):state.includeWatch===false?0:Math.min(2,pinned.length,budget),watched=Array.from({length:count},(_,i)=>{const r=pinned[((state.watchCursor||0)+i)%pinned.length],query='"'+r.url.replaceAll('"','')+'"';return {id:'watch:'+canonical(r.url),watchUrl:r.url,query,aliases:state.config.aliases,platform:r.platform||'dealer',country:r.country||'US',language:r.language||'en',searchUrl:'https://www.google.com/search?'+new URLSearchParams({q:query}),domain:new URL(r.url).hostname}});
  initSiteStats(state,plans);
- const historical=trigger==='schedule'&&!watchOnly?historyPlansForCycle(state,reportDay,clock()).slice(0,Math.min(2,budget-count)):[];
- const continuations=watchOnly||site||discoveryPlans?[]:selectContinuations(state,plans,reportDay,clock(),Math.min(2,budget-count-historical.length));
- const slots=Math.max(0,budget-count-historical.length-continuations.length);
  const scheduled=trigger==='schedule'&&!site&&!watchOnly&&!discoveryPlans;
+ const room=scheduled&&Object.keys(state.siteStats).length>=19?repeatSlots(state,reportDay):budget;
+ const historical=trigger==='schedule'&&!watchOnly?historyPlansForCycle(state,reportDay,clock()).slice(0,Math.min(2,budget-count,room)):[];
+ const continuations=watchOnly||site||discoveryPlans?[]:selectContinuations(state,plans,reportDay,clock(),Math.min(2,budget-count-historical.length,room-historical.length));
+ const slots=Math.max(0,budget-count-historical.length-continuations.length);
  const ready=p=>rotationReady(state,p,reportDay,clock());
  const remaining=tavily?.remaining&&!discoveryPlans&&!watchOnly?await tavily.remaining():0;
  const health=state.searchProviders??={};
- const available=p=>['rss','web'].some(n=>!cooling(health,n,p.domain,clock()))||
+ const free=p=>['rss','web'].some(n=>!cooling(health,n,p.domain,clock()));
+ const available=p=>free(p)||
    (remaining>0&&state.siteStats[siteKey(p)]?.lastTavilyCycleDay!==reportDay&&!cooling(health,'primary',p.domain,clock()));
  const stage=scheduled?stageQueue(plans,state,reportDay,{limit:slots,now:clock(),excluded:[...historical,...continuations],ready,available}):null;
+ const pool=choices=>tavilyPool(choices.filter(p=>!cooling(health,'primary',p.domain,clock())),state.siteStats,reportDay,remaining);
+ const selected=stage&&tavily?pool(stage.candidates):null;
+ if(selected)stage.batch=runnableBatch(stage,selected,free);
  let queue;
  if(discoveryPlans)queue=discoveryPlans.slice(0,budget);
  else if(site)queue=sitePlans(plans,state.completed||[],site,{limit:5,cursor:state.siteCursors?.[key]||0,failed:dayReport(state.monitor,dayOf()).pendingFailures.map(i=>i.plan)});
@@ -84,8 +89,8 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
  }
  if(tavily)state.searchQuota=tavily.summary();
  if(!queue.length){if(site)throw Error('该网站不在云端任务范围');return {attempted:0,success:0,failed:0,added:0,skipped:true,cycleComplete:!!stage?.cycleComplete};}
- const tavilyEligibleSites=tavily?tavilyPool((stage?.candidates||queue).filter(p=>!cooling(health,'primary',p.domain,clock())),state.siteStats,reportDay,remaining):undefined;
- const startedAt=scheduledAt,h={id:crypto.randomUUID(),startedAt,reportDay,...(cycle?{cycleId:cycle.id,cycleCutoff:cycle.cutoffAt}:{}),trigger,planned:queue.length,attempted:0,success:0,pending:0,failed:0,added:0,delta:[],items:[],running:true,deviceId:'fjd-cloud'};
+ const tavilyEligibleSites=tavily?(selected??pool(queue)):undefined;
+ const startedAt=scheduledAt,h={id:crypto.randomUUID(),startedAt,reportDay,...(cycle?{cycleId:cycle.id,cycleCutoff:cycle.cutoffAt}:{}),trigger,...(stage?.cycleComplete?{cycleComplete:true}:{}),planned:queue.length,attempted:0,success:0,pending:0,failed:0,added:0,delta:[],items:[],running:true,deviceId:'fjd-cloud'};
  state.monitor.coverageScopeAt||={};state.monitor.coverageScopeAt[h.reportDay]=startedAt;state.monitor.coverageScopes||={};state.monitor.coverageScopes[h.reportDay]=siteCoverage(plans,state.monitor,h.reportDay).rows.map(({platform,domain,keywordTotal})=>({platform,domain,keywordTotal}));state.history.unshift(h);state.history=state.history.slice(0,100);recordRun(state.monitor,h);state.lastAttempt=startedAt;let errors=0,imageTime=0,saveFailed=false;const persist=async options=>{try{await checkpoint(options)}catch(e){saveFailed=true;h.persistence='unconfirmed';throw e}};const deadline=Math.min(clock()+maxDurationMs,cycle?Date.parse(cycle.cutoffAt):Infinity);
  const market=marketProcessor||marketBatch({deadline,clock,verifyImages:(row,ms)=>imageVerifier([row],state,{maxDurationMs:ms})});
  try{await persist({progressOnly:true,incremental:true,caller:'scan-start'});for(const originalPlan of queue){const p=originalPlan.historicalEntry?{...originalPlan,keywordCombination:0,keywordCombinationCount:1}:rotationPlan(state,originalPlan,reportDay,clock());if(!p)continue;if(clock()>=deadline){h.cancelled=true;h.stopReason='达到单次云端时间预算，进度已保存，下次续查';break}await onSite({platform:p.platform,domain:p.domain||''});if(h.attempted)await wait(2500);if(clock()>=deadline){h.cancelled=true;h.stopReason='达到单次云端时间预算，进度已保存，下次续查';break}h.attempted++;const start=Date.now();let deferred=false;
@@ -115,7 +120,7 @@ export async function scan(state,{trigger='manual',site=null,watchOnly=false,now
    if(tavily)state.searchQuota=tavily.summary();
    if(!deferred&&item?.plan===p){
     if(!p.continuationKey&&!p.historicalEntry&&!p.watchUrl)item.queriedAliases=(p.aliases||[]).filter(a=>(item.query||'').toLowerCase().includes('"'+a.toLowerCase()+'"'));
-    if(stage&&!stage.first&&!p.continuationKey&&!p.historicalEntry)item.retry=true;
+    if(stage&&!stage.first&&!p.continuationKey&&!p.historicalEntry&&!p.watchUrl)item.retry=true;
     recordSite(state,item,reportDay);
    }
    if(!deferred&&!site&&!p.watchUrl&&!p.historicalEntry&&!p.continuationKey)state.cursor=(plans.findIndex(x=>x.id===p.id)+1)%plans.length;recordRun(state.monitor,h);if(!deferred&&h.attempted%Math.max(1,Number(checkpointInterval)||5)===0)await persist({progressOnly:true,incremental:true,caller:'scan-batch'});}

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {siteKey,tavilyPool} from '../coverage.js';
+import {siteKey,tavilyPool,runnableBatch,stageQueue,repeatSlots} from '../coverage.js';
+import {buildPlans,defaults} from '../model.js';
+import {unattemptedCount} from '../cloud/automation.mjs';
 import {cloudSearch} from '../cloud/search.mjs';
 const plans=Array.from({length:414},(_,i)=>({platform:'p',domain:i+'.example',country:'US',aliases:['FJDynamics'],query:'FJDynamics'}));
 test('20 full coverage for 15 days with no phase lock, independent of execution order',()=>{
@@ -36,4 +38,31 @@ test('selected sites use one basic query with ten results, others only use publi
  await cloudSearch(plans[1],opts);
  assert.equal(posts.length,1);assert.equal(posts[0].max_results,10);assert.equal(posts[0].search_depth,'basic');
  assert.deepEqual(posts[0].include_domains,[plans[1].domain]);
+});
+test('a selected site beyond 60 cooled domains can still use the sole available source',()=>{
+ const list=[...plans.slice(0,60),{platform:'a',domain:'last.example'}];
+ const stage=stageQueue(list,{monitor:{runs:[]}},'2027-01-01');
+ const pool=tavilyPool(stage.candidates,{},'2027-01-01',1);
+ assert.equal(stage.batch.length,60);
+ assert.deepEqual(runnableBatch(stage,pool,()=>false),[list.at(-1)]);
+ assert.deepEqual(runnableBatch(stage,new Set(),()=>false),list.slice(0,1));
+ assert.deepEqual(runnableBatch(stage,pool,()=>true),list.slice(0,60));
+});
+test('continuation and history slots do not replace the first index request or escape repeat bounds',()=>{
+ const day='2027-01-01',items=plans.slice(0,21).map((p,i)=>({...p,status:'待续查',
+  provider:i%2?'电商详情续查':'历史电商入口详情核验',marketDiscovery:{requests:1}}));
+ const state={siteStats:Object.fromEntries(plans.map(p=>[siteKey(p),{}])),monitor:{
+  coverageScopes:{[day]:plans},runs:[{reportDay:day,items}]}};
+ assert.equal(repeatSlots(state,day),0);
+ assert.equal(unattemptedCount(state,day),414);
+ assert.deepEqual(stageQueue(plans,state,day).batch,plans.slice(0,60));
+ items.push(...plans.map(p=>({...p,status:'失败'})));
+ assert.equal(stageQueue(plans,state,day).cycleComplete,true);
+});
+test('alias consolidation preserves listed markets and mandatory context of alternate case variants',()=>{
+ const pp=buildPlans({...defaults,regions:['US','DE'],platforms:['amazon'],aliases:['EX','ex'],
+  aliasTerritories:{EX:['US'],ex:['DE']},platformTerritory:'listed',
+  termRules:[{text:'ex',requiresContext:true,contextTerms:['autosteer']}]});
+ assert.equal(new Set(pp.map(p=>p.domain)).size,2);
+ assert.ok(pp.every(p=>p.query.includes('autosteer')&&p.aliases.length===1&&p.termRules.find(r=>r.text==='EX').requiresContext));
 });

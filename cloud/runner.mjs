@@ -87,7 +87,7 @@ async function checkpoint({imagesOnly=false,progressOnly=false,incremental=false
  let stage='prepare',primarySave='not-attempted';
  try{
  const useIncremental=(incremental===true||(imagesOnly&&!verify)||(progressOnly&&(caller==='python-ack'||caller==='report-before-delivery'||caller==='report-after-delivery')))&&typeof buildIncrementalCheckpoint==='function';
- const skipDraftRefresh=useIncremental&&['startup','scan-start','scan-batch','stage-batch','python-ack','report-after-delivery'].includes(caller);
+ const skipDraftRefresh=useIncremental&&['startup','scan-start','scan-batch','stage-batch','python-ack','report-after-delivery','chain-dispatch'].includes(caller);
  if(!imagesOnly){applyRecordPolicy(vault.state);refreshPriorities(vault.state);syncFormalReceipts(vault);if(!skipDraftRefresh)updateCycleDraft(vault.state);}
  if(imagesOnly&&pageEvidence)updateCycleDraft(vault.state);
  if(vault.integrationPolicy?.historyNative&&historyWriterMode(config)==='native'&&!historyOnly)queueHistory(vault);
@@ -358,7 +358,9 @@ async function main(){
   const formalFiles=(await store.listFiles(FORMAL_REPORT_PREFIX)).filter(p=>parseFormalReportDay(p)).sort();
   vault.state.monitor||={observations:[],reviews:[],runs:[],checks:[],updateChain:[],known:{}};
   vault.state.monitor.formalReports||={};
-  const m=vault.state.monitor,light=['auto','schedule'].includes(op)&&cycleAt().active&&!env.FJD_PAYLOAD;
+  // The native history writer verifies the whole sealed cohort on every checkpoint.
+  const needsHistoryBodies=historyWriterMode(config)==='native'&&config.feishuHistoryNative===true;
+  const m=vault.state.monitor,light=['auto','schedule'].includes(op)&&cycleAt().active&&!env.FJD_PAYLOAD&&!needsHistoryBodies;
   const required=new Set(Object.keys(m.reportDrafts||{}).filter(d=>!m.externalFormalRefs?.[d]));
   const indexed=new Map();
   if(light){

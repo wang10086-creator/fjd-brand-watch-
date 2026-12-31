@@ -1,5 +1,5 @@
 import {cycleAt,bjDay,cycleForDay} from '../report-cycle.js';
-import {siteKey} from '../coverage.js';
+import {siteKey,auxiliaryItem} from '../coverage.js';
 import {dayOf} from '../monitor.js';
 export const automationPolicy={searchHour:0,pushHour:10.5,dailyBudget:720,batchBudget:60};
 export function retryAfterAt(state){
@@ -38,7 +38,7 @@ export function unattemptedCount(state,day){
  for(const run of m.runs||[]){
   if(run.reportDay!==day)continue;
   for(const item of run.items||[]){
-   if(item.plan?.watchUrl||item.noRequest||item.searchState==='deferred_no_request')continue;
+   if(item.plan?.watchUrl||auxiliaryItem(item)||item.noRequest||item.searchState==='deferred_no_request')continue;
    if(['成功','失败','待续查'].includes(item.status))missing.delete(siteKey(item));
   }
  }

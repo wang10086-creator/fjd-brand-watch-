@@ -1,4 +1,4 @@
-import {projectCoverage} from './site-stats.js';
+import {projectCoverage,noRequestItem} from './site-stats.js';
 // A site is platform + domain. An index response is not proof of direct page access.
 export const siteKey=p=>p.platform+'|'+(p.domain||p.plan?.domain||'');
 export function failureKind(item){const code=item.errorCode||item.attempts?.findLast(a=>a.code)?.code;if(code===429)return 'source-rate-limit';if(code===401||code===403)return 'source-access';if(code>=500)return 'source-outage';if(code==='scope-unverified'||item.message?.includes('域外'))return 'scope-unverified';if(code?.startsWith?.('network-'))return code==='network-timeout'?'source-timeout':'source-error';if(/超时|timeout|aborted/i.test(item.message||''))return 'source-timeout';return 'source-error';}
@@ -30,16 +30,35 @@ export function coverageQueue(plans,monitor,day,{limit=60,cursor=0,now=Date.now(
  return result;
 }
 
+// Detail checks do not substitute for a site's daily index request.
+// Older compact records may retain the provider but omit its plan flags.
+export const auxiliaryItem=i=>!!(i.plan?.continuationKey||i.plan?.historicalEntry||
+ i.provider==='电商详情续查'||i.provider==='历史电商入口详情核验');
+export function repeatSlots(state,day){
+ const keys=Object.keys(state.siteStats||{});
+ const seen=new Set();let used=0;
+ for(const r of state.monitor.runs||[]){
+  if(r.reportDay!==day)continue;
+  for(const i of r.items||[]){
+   if(i.plan?.watchUrl||noRequestItem(i))continue;
+   if(auxiliaryItem(i)||seen.has(siteKey(i)))used++;
+   else seen.add(siteKey(i));
+  }
+ }
+ return Math.max(0,Math.floor(keys.length/19)-used);
+}
+
 export function stageQueue(plans,state,day,{limit=60,now=Date.now(),excluded=[],ready=()=>true,available=()=>true}={}){
  const stats=state.siteStats||{},selected=new Set(excluded.map(siteKey));
  const groups=new Map(),today=new Map(),repeats=new Map();
  let repeatCount=0;
  for(const r of state.monitor.runs||[]){
   for(const i of r.items||[]){
-   if(i.plan?.watchUrl||i.noRequest)continue;
+   if(i.plan?.watchUrl||noRequestItem(i))continue;
    const k=siteKey(i);
    if(i.retry)repeats.set(k,(repeats.get(k)||0)+1);
    if(r.reportDay!==day)continue;
+   if(auxiliaryItem(i)){repeatCount++;continue;}
    const entry=today.get(k)||{attempts:0,success:false};
    if(entry.attempts++)repeatCount++;
    if(i.status==='成功'||i.status==='待续查')entry.success=true;
@@ -71,6 +90,14 @@ export function stageQueue(plans,state,day,{limit=60,now=Date.now(),excluded=[],
  const cap=first?limit:Math.min(limit,Math.max(0,Math.floor(groups.size/19)-repeatCount-excluded.length));
  const batch=candidates.slice(0,cap);
  return {first,candidates,batch,cycleComplete:!first&&!batch.length&&!excluded.length};
+}
+
+// First assign the independent primary pool, then fill slots in FIFO order
+// among sites that have a usable source. Keep one explicit deferral if all
+// sources are unavailable, so callers can persist the provider pause.
+export function runnableBatch(stage,eligible,free){
+ const usable=stage.candidates.filter(p=>eligible.has(siteKey(p))||free(p));
+ return usable.length?usable.slice(0,stage.batch.length):stage.batch.slice(0,1);
 }
 
 // Rank the remaining sites before slicing the batch. Never use lastAttemptAt here.
