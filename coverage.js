@@ -14,7 +14,16 @@ export function siteCoverage(plans,monitor,day){
 export function coverageQueue(plans,monitor,day,{limit=60,cursor=0,now=Date.now()}={}){
  const finished=new Set((monitor.runs||[]).filter(r=>r.reportDay===day).flatMap(r=>(r.items||[]).filter(i=>i.status==='成功'&&i.keywordCombination===undefined).map(i=>i.plan?.id).filter(Boolean)));const rotated=Array.from({length:plans.length},(_,i)=>plans[(cursor+i)%plans.length]).filter(p=>!finished.has(p.id));const cov=siteCoverage(plans,monitor,day),byKey=new Map(cov.rows.map(s=>[s.key,s])),groups=new Map();for(const p of rotated){const k=siteKey(p);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(p)}
  const rank=k=>{const s=byKey.get(k);return !s?.attempted?0:!s.success&&now-Date.parse(s.at||0)>=20*60000?1:s.success?2:3};
- const keys=[...groups.keys()].sort((a,b)=>rank(a)-rank(b)),result=[];let depth=0;
+ // Never-seen sites first, then the longest wait. Keep the rotating cursor
+ // for ties, and leave the same-day retry delay and successful sites intact.
+ const lastAttempt=new Map();
+ for(const run of monitor.runs||[])for(const item of run.items||[]){
+  if(item.plan?.watchUrl||item.plan?.historicalEntry)continue;
+  const key=siteKey(item),at=Date.parse(item.at||run.startedAt);
+  if(Number.isFinite(at)&&at<=now&&at>(lastAttempt.get(key)||0))lastAttempt.set(key,at);
+ }
+ const keys=[...groups.keys()].sort((a,b)=>rank(a)-rank(b)||
+  (rank(a)===0?(lastAttempt.get(a)||0)-(lastAttempt.get(b)||0):0)),result=[];let depth=0;
  while(result.length<limit){let any=false;for(const k of keys){if(rank(k)===3)continue;const p=groups.get(k)[depth];if(p){result.push(p);any=true;if(result.length>=limit)break;}}if(!any)break;depth++;}
  return result;
 }
