@@ -6,6 +6,7 @@ import {addDay,bjDay,cycleAt} from '../report-cycle.js';
 export const DAILY_LIMIT = 35;
 const MONTHLY_LIMIT = 1000;
 const TTL = 15 * 60000;
+const REFRESH_BUFFER = 2 * 60000;
 const ledger = '/contents/tavily-daily.json';
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const validDay = day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) && addDay(day,0) === day;
@@ -14,7 +15,8 @@ const period = now => {
   return {day,month:day.slice(0,7),cycleDay:cycleAt(now).day};
 };
 const isCurrent = (frame,now) => frame.day === bjDay(now) && frame.cycleDay === cycleAt(now).day;
-const fresh = (time,now) => integer(time) && time <= now && now - time < TTL;
+// Leave room for the ledger round-trip, both locally and after a handoff.
+const fresh = (time,now) => integer(time) && time <= now && now - time < TTL - REFRESH_BUFFER;
 
 function overrideLimit(override) {
   if (override == null || override === '') return DAILY_LIMIT;
@@ -146,8 +148,17 @@ export function createTavilyBudget({request,branch,apiKey,clock=Date.now,fetcher
       if (view.monthUsed >= MONTHLY_LIMIT || view.monthlyAvailable === 0) return stop('monthly-limit');
       if (view.usedToday >= Math.min(hardCap,view.dailyCap ?? DAILY_LIMIT) ||
           view.usedInCycle >= Math.min(hardCap,view.cycleLimit ?? DAILY_LIMIT)) return stop('daily-limit');
-      try { view.monthlyAvailable = await allowance(view,clock(),signal); }
-      catch { return stop('usage-unconfirmed'); }
+      // If the worker was suspended during verification, refresh once before
+      // calculating limits. Age alone must never block the next reservation.
+      let verifiedAt = clock();
+      for (let attempt=0; attempt<2; attempt++) {
+        if (signal?.aborted || !isCurrent(view,verifiedAt)) return 0;
+        try { view.monthlyAvailable = await allowance(view,verifiedAt,signal); }
+        catch { return stop('usage-unconfirmed'); }
+        verifiedAt = clock();
+        if (fresh(checked.at,verifiedAt)) break;
+      }
+      if (signal?.aborted || !isCurrent(view,verifiedAt) || !fresh(checked.at,verifiedAt)) return 0;
       if (!view.monthlyAvailable) return stop('monthly-limit');
       // Fix today's share once, rather than dividing the already-debited
       // allowance again after each reservation. The cycle lock survives midnight.
@@ -156,12 +167,11 @@ export function createTavilyBudget({request,branch,apiKey,clock=Date.now,fetcher
       view.remaining = Math.max(0, Math.min(view.monthlyAvailable,
         view.dailyCap-view.usedToday, Math.min(view.dailyCap,view.cycleLimit)-view.usedInCycle));
       if (!view.remaining) return stop('daily-limit');
-      if (signal?.aborted || !isCurrent(view,clock()) || !fresh(checked.at,clock())) return stop('expired');
       if (!reserve) return view.remaining;
       const value = {version:2,day:view.day,month:view.month,cycleDay:view.cycleDay,
         usedToday:view.usedToday+1,usedInCycle:view.usedInCycle+1,monthUsed:view.monthUsed+1,
         dailyCap:view.dailyCap,cycleLimit:view.cycleLimit,monthlyAvailable:view.monthlyAvailable-1,
-        usageAt:checked.at,updatedAt:new Date(clock()).toISOString()};
+        usageAt:checked.at,updatedAt:new Date(verifiedAt).toISOString()};
       value.usageStamp = stamp(value);
       let result;
       try {
@@ -179,7 +189,7 @@ export function createTavilyBudget({request,branch,apiKey,clock=Date.now,fetcher
       entry = value;
       const {usageStamp,usageAt,updatedAt,version,...counts} = value;
       view = {...counts,remaining:view.remaining-1};
-      return {day:view.day,cycleDay:view.cycleDay,checkedAt:checked.at};
+      return {day:view.day,cycleDay:view.cycleDay};
     }
   }
   function access(reserve,signal) {
@@ -201,8 +211,9 @@ export function createTavilyBudget({request,branch,apiKey,clock=Date.now,fetcher
           (body.max_results != null && (!integer(body.max_results) || body.max_results<1 || body.max_results>10))) return skip('invalid-request');
       const payload = JSON.stringify(body);
       const booked = await access(true,options.signal);
-      if (!booked) return skip(blocked || 'aborted');
-      if (options.signal?.aborted || !isCurrent(booked,clock()) || !fresh(booked.checkedAt,clock())) return skip('expired');
+      if (!booked) return skip(blocked || (options.signal?.aborted?'aborted':'expired'));
+      // Cache expiry governs the next booking, not a confirmed CAS debit.
+      if (options.signal?.aborted || !isCurrent(booked,clock())) return skip('expired');
       sent++;
       const response = await send(url,{method:'POST',body:payload,signal:options.signal,redirect:'error',headers:{
         'Content-Type':'application/json','X-Client-Source':'fjd-brand-watch',Authorization:'Bearer '+key

@@ -22,6 +22,7 @@ function fixture(entry=null) {
       }
       assert.equal(options.branch,'isolated');
       f.writes++;
+      f.now+=f.putMs||0;
       assert.equal(method,'PUT');
       if (f.conflicts>0 || sha!==options.sha) {
         f.conflicts=Math.max(0,f.conflicts-1);
@@ -31,6 +32,7 @@ function fixture(entry=null) {
       assert.doesNotMatch(bytes,/fixture-only|Bearer|Authorization/);
       f.entry=JSON.parse(bytes);
       f.rev++;
+      f.afterPut?.();
       if(f.lost)throw Error('reply lost');
       return {content:{sha:'rev-'+f.rev},commit:{sha:'a'.repeat(40)}};
     },
@@ -38,6 +40,7 @@ function fixture(entry=null) {
       assert.equal(url,'https://api.tavily.com/usage');
       assert.equal(options.redirect,'error');
       f.checks++;
+      f.onCheck?.(f.checks);
       if(f.timeout)throw new DOMException('time limit','TimeoutError');
       return {ok:true,json:async()=>({account:f.account,key:f.keyData})};
     },...opts
@@ -88,11 +91,11 @@ test('06: exhausted, unsafe, malformed and timed out accounts never send POST',a
     await assert.rejects(b.search(endpoint,{...body,body:invalid},f.send),{reason:'invalid-request'});
   assert.equal(f.posts+f.writes+f.checks,0);
 });
-test('06: positive /usage survives restarts for exactly 15 minutes, key change invalidates immediately',async()=>{
+test('06: positive /usage survives restarts until its 2-minute refresh window, key change invalidates immediately',async()=>{
   const f=fixture();
   const b=f.make();
   await f.use(b);
-  f.now+=899999;
+  f.now+=13*60000-1;
   await f.use();
   assert.equal(f.checks,1);
   f.now++;f.account.paygo_usage=1;
@@ -105,6 +108,88 @@ test('06: positive /usage survives restarts for exactly 15 minutes, key change i
   await assert.rejects(other.use(other.make({apiKey:'other-fixture'})),{reason:'usage-unconfirmed'});
   assert.equal(other.checks,2);
   assert.equal(other.posts,1);
+});
+test('AC-05: a new worker at 14m58s refreshes before a 5s PUT and can reserve again',async()=>{
+  const f=fixture();
+  await f.use();
+  f.now+=14*60000+58000;
+  f.putMs=5000;
+  const worker=f.make();
+  const outcomes=[];
+  for(let n=0;n<2;n++)outcomes.push(await f.use(worker).then(()=> 'sent',e=>e.reason));
+  assert.deepEqual({writes:f.writes,posts:f.posts,burned:f.writes-f.posts,outcomes},
+    {writes:3,posts:3,burned:0,outcomes:['sent','sent']});
+  assert.equal(f.checks,2);
+  assert.equal(f.entry.usageAt,base+898000);
+  assert.equal(worker.summary().reason,undefined);
+});
+test('AC-05: in-process reuse and a 409 reread respect the 13-minute refresh boundary',async()=>{
+  for(const conflict of [false,true]){
+    const f=fixture(),worker=f.make();
+    await f.use(worker);
+    f.now+=13*60000-1;
+    if(conflict){f.putMs=1;f.conflicts=1;}
+    else f.now++;
+    f.account.paygo_usage=1;
+    await assert.rejects(f.use(worker),{reason:'usage-unconfirmed'});
+    assert.equal(f.checks,2);
+    assert.equal(f.posts,1);
+    assert.equal(f.rev,1);
+    assert.equal(f.writes,conflict?2:1);
+  }
+});
+test('AC-05: if /usage ages out before PUT, refresh once and verify the fresh balance',async()=>{
+  for(const free of [true,false]){
+    const f=fixture(),worker=f.make();
+    f.onCheck=n=>{
+      if(n===1)f.now+=15*60000;
+      if(n===2&&!free)f.account.plan_usage=1000;
+    };
+    if(free){
+      await f.use(worker);
+      await f.use(worker);
+      assert.equal(f.entry.usageAt,base+15*60000);
+    }else await assert.rejects(f.use(worker),{reason:'monthly-limit'});
+    assert.equal(f.checks,2);
+    assert.equal(f.posts,free?2:0);
+    assert.equal(f.writes,f.posts);
+  }
+});
+test('AC-05: a second pre-write expiry refuses only that request, not the next one',async()=>{
+  const f=fixture(),worker=f.make();
+  f.onCheck=n=>{if(n<=2)f.now+=15*60000};
+  await assert.rejects(f.use(worker),{reason:'expired'});
+  assert.equal(f.checks,2);
+  assert.equal(f.writes,0);
+  await f.use(worker);
+  assert.equal(f.checks,3);
+  assert.equal(f.posts,1);
+});
+test('AC-05: a confirmed reservation that outlives the cache is sent once, next request revalidates',async()=>{
+  const f=fixture(),worker=f.make();
+  await f.use(worker);
+  f.now+=13*60000-1;
+  f.putMs=2*60000+2;
+  await f.use(worker);
+  assert.equal(f.checks,1);
+  assert.equal(f.posts,2);
+  f.account.paygo_usage=1;
+  await assert.rejects(f.use(worker),{reason:'usage-unconfirmed'});
+  assert.equal(f.checks,2);
+  assert.equal(f.posts,f.writes);
+  assert.equal(f.posts,2);
+});
+test('AC-05: a confirmed PUT cannot override an abort, midnight, or 18:00 cycle change',async()=>{
+  for(const at of ['17:59:59','23:59:59','19:00:00']){
+    const f=fixture(),controller=new AbortController();
+    f.now=Date.parse(day+'T'+at+'+08:00');
+    f.putMs=5000;
+    if(at==='19:00:00')f.afterPut=()=>controller.abort();
+    const worker=f.make();
+    await assert.rejects(worker.search(endpoint,{...body,signal:controller.signal},f.send),{reason:'expired'});
+    assert.equal(f.rev,1);
+    assert.equal(f.posts,0);
+  }
 });
 test('07: two stale writes re-read and succeed, a third conflict or ambiguous response blocks POST',async()=>{
   for(const conflicts of [1,2,3]){
